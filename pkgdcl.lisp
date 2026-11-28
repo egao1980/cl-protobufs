@@ -134,6 +134,7 @@
    #:protobuf-error
    #:unknown-type
    #:unknown-field-type
+   #:decode-error
 
    ;; Extensions
    #:get-extension

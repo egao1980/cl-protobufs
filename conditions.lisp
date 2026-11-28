@@ -46,3 +46,20 @@
   (error 'unknown-field-type
          :format-control "unknown field type ~S for field ~S in ~S"
          :format-arguments (list type field object)))
+
+(define-condition decode-error (protobuf-error)
+  ()
+  (:documentation
+   "Indicates malformed wire-format data while deserializing: a varint, a
+    fixed-width value, a length-delimited field, a packed field or a nested
+    message runs past the end of the buffer or past the END given to the
+    deserializer (or past the end of its enclosing message)."))
+
+(declaim (ftype (function (t t t) nil) decode-past-limit))
+(defun decode-past-limit (index size limit)
+  "Signal a decode-error: SIZE octets starting at INDEX do not fit below
+   LIMIT, the end of the data being decoded."
+  (error 'decode-error
+         :format-control "Truncated protobuf data: ~D octet~:P needed at ~
+                          index ~D, but the data ends at index ~D"
+         :format-arguments (list size index limit)))
