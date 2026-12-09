@@ -84,17 +84,26 @@ deserializers read those octets back to an equal message."
    (pb:make-neg-ints :packed-ints (list -1 -7 (- (expt 2 31)) 1))))
 
 (deftest negative-enum (negative-int32-suite)
+  ;; Before 2.0.4 a negative enum value signalled a TYPE-ERROR on serialize
+  ;; (upstream qitab/cl-protobufs#566).
   (assert-encodes "20feffffffffffffffff01" (pb:make-neg-ints :sign :neg))
+  (assert-encodes "30feffffffffffffffff013001"
+                  (pb:make-neg-ints :signs (list :neg :pos)))
   (assert-encodes "2a0bfeffffffffffffffff0101"
-                  (pb:make-neg-ints :packed-signs (list :neg :pos))))
+                  (pb:make-neg-ints :packed-signs (list :neg :pos)))
+  (dolist (decode (list #'decode-fast #'decode-slow))
+    (assert-eq :neg (pb:sign (funcall decode (hex "20feffffffffffffffff01"))))
+    (assert-equal '(:neg :pos)
+                  (pb:signs (funcall decode (hex "30feffffffffffffffff013001"))))))
 
 (deftest legacy-five-octet-form (negative-int32-suite)
-  ;; Older writers (cl-protobufs before 2.0.4) wrote five octets.
+  ;; Older writers (cl-protobufs int32 before 2.0.4) wrote five octets.
   (dolist (decode (list #'decode-fast #'decode-slow))
     (assert-eql -7 (pb:int-value (funcall decode (hex "08f9ffffff0f"))))
     (assert-equal '(-7) (pb:ints (funcall decode (hex "10f9ffffff0f"))))
     (assert-equal '(-7) (pb:packed-ints (funcall decode (hex "1a05f9ffffff0f"))))
     (assert-eq :neg (pb:sign (funcall decode (hex "20feffffff0f"))))
+    (assert-equal '(:neg) (pb:signs (funcall decode (hex "30feffffff0f"))))
     (assert-equal '(:neg :pos)
                   (pb:packed-signs (funcall decode (hex "2a06feffffff0f01"))))))
 

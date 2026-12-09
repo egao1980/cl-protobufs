@@ -23,4 +23,5 @@ message NegInts {
   repeated int32 packed_ints = 3 [packed = true];
   optional Sign sign = 4;
   repeated Sign packed_signs = 5 [packed = true];
+  repeated Sign signs = 6;
 }
