@@ -88,7 +88,8 @@ Parameters
              (tser6  (serialize-to-bytes test6 'basic-test6))
              (tser7  (serialize-to-bytes test7 'basic-test7)))
          (assert-equalp #(#x08 #x96 #x01) tser1)
-         (assert-equalp #(#x08 #xEA #xFE #xFF #xFF #x0F) tser1b)
+         ;; A negative int32 is sign-extended to ten octets, as in other implementations.
+         (assert-equalp #(#x08 #xEA #xFE #xFF #xFF #xFF #xFF #xFF #xFF #xFF #x01) tser1b)
          (assert-equalp #(#x12 #x07 #x74 #x65 #x73 #x74 #x69 #x6E #x67) tser2)
          (assert-equalp #(#x1A #x03 #x08 #x96 #x01) tser3)
          (assert-equalp #(#x1A #x09 #x12 #x07 #x74 #x65 #x73 #x74 #x69 #x6E #x67) tser4)
