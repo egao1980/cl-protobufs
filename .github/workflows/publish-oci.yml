@@ -22,7 +22,19 @@ env:
   PROTOC_VERSION: "34.1"
 
 jobs:
+  # macOS: self-hosted first, hosted when the Mac is away (cl-repository#253, #389).
+  route:
+    runs-on: ubuntu-latest
+    outputs:
+      map: ${{ steps.mac.outputs.map }}
+    steps:
+      - id: mac
+        uses: egao1980/cl-repository/.github/actions/macos-runner@main
+        with:
+          mode: ${{ vars.SELF_HOSTED_MACOS }}
+
   build:
+    needs: route
     strategy:
       fail-fast: true
       matrix:
@@ -40,7 +52,10 @@ jobs:
             runner: macos-latest
             protoc_platform: osx-aarch_64
 
-    runs-on: ${{ matrix.runner }}
+    runs-on: ${{ fromJSON(needs.route.outputs.map)[matrix.runner] || matrix.runner }}
+    env:
+      # The self-hosted Mac runs a newer macOS than hosted runners (cl-repository#255).
+      MACOSX_DEPLOYMENT_TARGET: "26.0"
     steps:
       - uses: actions/checkout@v4
 
@@ -101,9 +116,9 @@ jobs:
           chmod +x scripts/bundle-protoc-plugin.sh
           ./scripts/bundle-protoc-plugin.sh protoc/build/protoc-gen-cl-pb artifacts/lib
           # Official static protoc release binary (portable, no dynamic deps)
-          curl -fsSL -o /tmp/protoc.zip \
+          curl -fsSL -o "${RUNNER_TEMP}/protoc.zip" \
             "https://github.com/protocolbuffers/protobuf/releases/download/v${PROTOC_VERSION}/protoc-${PROTOC_VERSION}-${{ matrix.protoc_platform }}.zip"
-          unzip -j -o /tmp/protoc.zip bin/protoc -d artifacts/lib
+          unzip -j -o "${RUNNER_TEMP}/protoc.zip" bin/protoc -d artifacts/lib
           cp generated/*.lisp artifacts/generated/
           chmod +x artifacts/lib/protoc artifacts/lib/protoc-gen-cl-pb
           artifacts/lib/protoc --version
