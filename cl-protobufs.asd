@@ -10,7 +10,7 @@
 (defsystem :cl-protobufs
   :name "CL Protobufs"
   :author "Scott McKay"
-  :version "2.0.3"
+  :version "2.0.4"
   :licence "MIT-style"
   :maintainer ("Jon Godbout" "Carl Gay" "Ben Kuehnert")
   :description      "Protobufs for Common Lisp"
@@ -193,7 +193,7 @@ and functionality for working with them."
 (defsystem :cl-protobufs/tests
   :name "Protobufs Tests"
   :author "Scott McKay"
-  :version "2.0.3"
+  :version "2.0.4"
   :licence "MIT-style"
   :maintainer ("Jon Godbout" "Carl Gay" "Ben Kuehnert")
   :description      "Test code for Protobufs for Common Lisp"
@@ -348,6 +348,13 @@ and functionality for working with them."
     :depends-on ("root-suite")
     :components ((:protobuf-source-file "truncated-input")
                  (:file "truncated-input-test")))
+
+   (:module "negative-int32-test"
+    :serial t
+    :pathname ""
+    :depends-on ("root-suite")
+    :components ((:protobuf-source-file "negative-int32")
+                 (:file "negative-int32-test")))
 
    (:module "lisp-alias-test"
     :serial t

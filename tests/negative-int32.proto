@@ -1,0 +1,26 @@
+// Copyright 2026 Google LLC
+//
+// Use of this source code is governed by an MIT-style
+// license that can be found in the LICENSE file or at
+// https://opensource.org/licenses/MIT.
+
+syntax = "proto2";
+
+package negative_int32_test;
+
+// A negative int32 or enum value is sign-extended to 64 bits on the wire:
+// a ten-octet varint, as in the C++, Java and Python implementations.
+
+enum Sign {
+  NEG = -2;
+  ZERO = 0;
+  POS = 1;
+}
+
+message NegInts {
+  optional int32 int_value = 1;
+  repeated int32 ints = 2;
+  repeated int32 packed_ints = 3 [packed = true];
+  optional Sign sign = 4;
+  repeated Sign packed_signs = 5 [packed = true];
+}
