@@ -51,44 +51,53 @@
 
 (defun-inline custom-serializer (type)
   (the (or null function)
-       #+sbcl (let ((name `(:protobuf :serialize ,type)))
-                (if (fboundp name) (fdefinition name)))
+       #+sbcl (sb-int:dx-let ((name (list :protobuf :serialize type)))
+                (fboundp name))
        #-sbcl (get type :serialize)))
 
 (defun-inline custom-deserializer (type)
   (the (or null function)
-       #+sbcl(let ((name `(:protobuf :deserialize ,type)))
-               (if (fboundp name) (fdefinition name)))
-       #-sbcl(get type :deserialize)))
+       #+sbcl (sb-int:dx-let ((name (list :protobuf :deserialize type)))
+                (fboundp name))
+       #-sbcl (get type :deserialize)))
 
 ;;; Serialization
+
+(defun %serialize-to-buffer (object type)
+  "Serializes OBJECT of type TYPE into a new OCTET-BUFFER using wire format."
+  (let ((fast-function (custom-serializer type))
+        (b (make-octet-buffer 100)))
+    (if fast-function
+        (funcall (the function fast-function) object b)
+        (serialize-message object (find-message-descriptor type) b))
+    b))
 
 (defun serialize-to-stream (object stream &optional (type (type-of object)))
   "Serialize OBJECT of type TYPE onto the STREAM using wire format.
    OBJECT and TYPE are as described in SERIALIZE-TO-BYTES."
-  (let ((buffer (serialize-to-bytes object type)))
-    ;; Todo: serialization to a stream can skip the compactification step.
-    ;; Instead use CALL-WITH-EACH-CHUNK on the uncompactified buffer
-    ;; which will iterate over ranges of octets that contain no intervening
-    ;; deletion markers.
-    (write-sequence buffer stream)
-    buffer))
+  (let ((precomputed-bytes (proto-%%bytes object)))
+    (if precomputed-bytes
+        (progn
+          (write-sequence precomputed-bytes stream)
+          nil)
+        (let ((b (%serialize-to-buffer object type)))
+          ;; Compactify deletion gaps in-place within the existing OCTET-BUFFER
+          ;; blocks and write each block directly to STREAM. This avoids
+          ;; allocating and copying into a single contiguous array via
+          ;; CONCATENATE-BLOCKS, while also avoiding the per-submessage
+          ;; WRITE-SEQUENCE call overhead that writing uncompacted chunks
+          ;; between backpatch deletion markers would incur.
+          (flet ((out-block (block length)
+                   (write-sequence block stream :start 0 :end length)))
+            (declare (dynamic-extent #'out-block))
+            (call-with-each-block #'out-block (compactify-blocks b)))))))
 
 (defun serialize-to-bytes (object &optional (type (type-of object)))
   "Serializes OBJECT into a new vector of (unsigned-byte 8) using wire format.
    TYPE is a symbol naming a protobuf descriptor class."
-  (or (and (slot-exists-p object '%%bytes)
-           (proto-%%bytes object))
-      (let ((fast-function
-             #-sbcl (get type :serialize)
-             #+sbcl (when (fboundp `(:protobuf :serialize ,type))
-                      (fdefinition `(:protobuf :serialize ,type))))
-            (b (make-octet-buffer 100)))
-        (if fast-function
-            (funcall (the function fast-function) object b)
-            (serialize-message object (find-message-descriptor type) b))
-        (let ((compact-buf (compactify-blocks b)))
-          (concatenate-blocks compact-buf)))))
+  (or (proto-%%bytes object)
+      (let ((compact-buf (compactify-blocks (%serialize-to-buffer object type))))
+        (concatenate-blocks compact-buf))))
 
 ;; Serialize the object using the given protobuf type
 
@@ -100,9 +109,11 @@
   (declare (buffer buffer))
   (if (and (message-p msg)
            (message-%%skipped-bytes msg))
-      (let ((skipped-bytes (message-%%skipped-bytes msg)))
-        (buffer-ensure-space buffer (length skipped-bytes))
-        (fast-octets-out buffer skipped-bytes))
+      (let* ((skipped-bytes (message-%%skipped-bytes msg))
+             (len (length skipped-bytes)))
+        (buffer-ensure-space buffer len)
+        (fast-octets-out buffer skipped-bytes)
+        len)
       0))
 
 ;; The default function uses metadata from the message descriptor.
@@ -140,17 +151,17 @@ Parameters:
   (let ((kind (proto-kind field)))
     (unless
         (if (eq kind :extends)
-            (has-extension object (slot-value field 'external-field-name))
-            (has-field object (slot-value field 'external-field-name)))
+            (has-extension object (proto-external-field-name field))
+            (has-field object (proto-external-field-name field)))
       (return-from emit-field 0))
-    (let* ((type   (slot-value field 'class))
+    (let* ((type   (proto-class field))
            (field-num  (proto-index field))
            (value  (cond ((eq kind :extends)
-                          (get-extension object (slot-value field 'external-field-name)))
+                          (get-extension object (proto-external-field-name field)))
                          ((proto-lazy-p field)
-                          (slot-value object (slot-value field 'internal-field-name)))
+                          (slot-value object (proto-internal-field-name field)))
                          (t
-                          (proto-slot-value object (slot-value field 'external-field-name))))))
+                          (proto-slot-value object (proto-external-field-name field))))))
       (if (eq (proto-label field) :repeated)
           (or (emit-repeated-field value type (proto-packed field) field-num kind buffer)
               (unknown-field-type type field object))
@@ -172,7 +183,7 @@ Parameters:
     (cond ((and packed-p (packed-type-p type))
            ;; Handle scalar types. proto-packed-p of enum types returns nil,
            ;; so packed enum fields are handled below.
-           (serialize-packed value type field-num buffer))
+           (serialize-packed value type field-num buffer (vectorp value)))
           ((scalarp type)
            (let ((tag (make-tag type field-num))
                  (size 0))
@@ -224,8 +235,7 @@ Parameters:
             (iincf size (encode-uint32 tag buffer))
             ;; If MSG has %%BYTES bound, then it is a lazy field, and BYTES is
             ;; the pre-computed serialization of MSG, so output that.
-            (let ((precomputed-bytes (and (slot-exists-p msg '%%bytes)
-                                          (proto-%%bytes msg)))
+            (let ((precomputed-bytes (proto-%%bytes msg))
                   (submessage-size 0))
               (with-placeholder (buffer) ; reserve space for submessage-size in buffer
                 (cond (precomputed-bytes
@@ -303,8 +313,7 @@ Parameters:
         (t
          ;; If MSG has %%BYTES bound, then it is a lazy field, and %%BYTES is
          ;; the pre-computed serialization of MSG, so output that.
-         (let ((precomputed-bytes (and (slot-exists-p msg '%%bytes)
-                                       (proto-%%bytes msg)))
+         (let ((precomputed-bytes (proto-%%bytes msg))
                (custom-serializer (custom-serializer type))
                (tag-size (encode-uint32 (make-wire-tag $wire-type-string field-num) buffer))
                (submessage-size 0))
@@ -343,13 +352,11 @@ Parameters:
   (unless (<= 0 start end (length buffer))
     (protobuf-error "Invalid range [~D, ~D) for a buffer of length ~D"
                     start end (length buffer)))
-  (let ((fast-function
-         #-sbcl (get type :deserialize)
-         #+sbcl (when (fboundp `(:protobuf :deserialize ,type))
-                  (fdefinition `(:protobuf :deserialize ,type)))))
-    (if fast-function
-        (funcall (the function fast-function) buffer start end)
-        (%deserialize type buffer start end))))
+  (with-top-level-recursion-limit
+    (let ((fast-function (custom-deserializer type)))
+      (if fast-function
+          (funcall (the function fast-function) buffer start end)
+          (%deserialize type buffer start end)))))
 
 ;; Allow clients to add their own methods.
 ;; For example, you might want to preserve object identity.
@@ -370,9 +377,7 @@ Parameters:
 ;; The default method uses metadata from the message descriptor.
 (defmethod %deserialize ((msg-desc message-descriptor) buffer start end
                          &optional (end-tag 0))
-  (let* ((class-name
-          (or (proto-alias-for msg-desc) (proto-class msg-desc)))
-         (class (find-class class-name)))
+  (let ((class (find-class (proto-class msg-desc))))
     (deserialize-structure-object
      msg-desc buffer start end end-tag class)))
 
@@ -441,8 +446,7 @@ See field-descriptor for the distinction between index, offset, and bool-number.
   "Lazily compute and memoize a field map for message-descriptor
    MESSAGE. This is not needed unless the generic deserializer is
    executed."
-  (if (slot-boundp message 'field-vect)
-      (proto-field-vect message)
+  (or (proto-field-vect message)
       (setf (proto-field-vect message)
             (make-field-map (append
                              (proto-fields message)
@@ -594,9 +598,15 @@ Parameters:
              (rplaca cell initargs)
              (when (eq (proto-label field) :repeated)
                (let ((data (nreverse (second cell))))
+                 (declare (type list data))
                  (setf (second cell)
                        (if (eq :vector (proto-container field))
-                           (coerce data 'vector) data))))
+                           (make-array (length data)
+                                       :element-type (pick-vector-element-type (proto-type field))
+                                       :adjustable t
+                                       :fill-pointer (length data)
+                                       :initial-contents data)
+                           data))))
              (cond ((eq (proto-kind field) :extends)
                     ;; If an extension we'll have to set it manually later...
                     (push `(,(proto-external-field-name field) ,(second cell))
@@ -636,13 +646,10 @@ Parameters:
           ;; exist in our version of the message
           (loop for extension in extension-list do
             (set-extension new-struct (first extension) (second extension)))
-          (when bool-map
-            (loop with bool-vec = (slot-value new-struct '%%bool-values)
-                  for (bool-index . value) in bool-map do
-                    (setf (bit bool-vec bool-index) (if value 1 0))))
-          (loop with is-set = (slot-value new-struct '%%is-set)
-                for offset in offset-list do
-                  (setf (bit is-set offset) 1))
+          (loop for (bool-index . value) in bool-map do
+            (set-bit (slot-value new-struct '%%bool-values) bool-index (if value 1 0)))
+          (loop for offset in offset-list do
+            (set-bit (slot-value new-struct '%%is-set) offset 1))
           (when skipped-bytes-tuple
             (setf (message-%%skipped-bytes new-struct)
                   (make-skipped-byte-vector skipped-bytes-tuple buffer)))
@@ -671,7 +678,7 @@ Parameters:
                         (setf (car cell)
                               (make-hash-table :test (if (eql (proto-key-type map-desc) 'string)
                                                          #'equal
-                                                         #'eq))))
+                                                         #'eql))))
                       (let (map-tag map-len key-data start map-end val-data)
                         (multiple-value-setq (map-len index)
                           (decode-uint32 buffer index limit))
@@ -680,7 +687,7 @@ Parameters:
                         ;; Entries are decoded with the end of the map entry as their limit.
                         (setq map-end (+ map-len start))
                         (loop
-                          (when (= index map-end)
+                          (when (>= index map-end)
                             (assert key-data)
                             (setf (gethash key-data (car cell)) val-data)
                             (return))
@@ -757,29 +764,31 @@ Parameters:
                                  0)))
                (if group-p
                    (multiple-value-bind (obj end)
-                       (cond (deserializer
-                              (funcall deserializer buffer index limit end-tag))
-                             (t
-                              (%deserialize
-                               submessage buffer index limit end-tag)))
+                       (with-recursion-depth-limit
+                         (cond (deserializer
+                                (funcall deserializer buffer index limit end-tag))
+                               (t
+                                (%deserialize
+                                 submessage buffer index limit end-tag))))
                      (values (if repeated-p (cons obj (car cell)) obj)
                              end))
                    (multiple-value-bind (embedded-msg-len start)
                        (decode-uint32 buffer index limit)
                      (check-limit start embedded-msg-len limit)
                      (let* ((end (+ start embedded-msg-len))
-                            (deserializer (custom-deserializer type))
                             (obj
                              (cond (lazy-p
                                     ;; For lazy fields, just store bytes in the %%bytes field.
                                     (make-message-with-bytes type (subseq buffer start end)))
                                    (deserializer
-                                    (funcall deserializer buffer
-                                             start end end-tag))
+                                    (with-recursion-depth-limit
+                                      (funcall deserializer buffer
+                                               start end end-tag)))
                                    (t
-                                    (%deserialize
-                                     submessage buffer
-                                     start end end-tag)))))
+                                    (with-recursion-depth-limit
+                                      (%deserialize
+                                       submessage buffer
+                                       start end end-tag))))))
                        (values (if repeated-p (cons obj (car cell)) obj)
                                end))))))))))
 
@@ -1030,7 +1039,16 @@ Parameters:
                           (unknown-field-type class field message)))))
          ((nil) nil)))))
 
-(defun generate-field-deserializer (message field vbuf vidx vlim)
+(defvar *deserializer-limit* nil
+  "While a deserializer is being generated: the symbol naming the end of the
+   data the field being generated must fit in, or NIL for the end of the buffer.")
+
+(defun deserializer-limit-form (vbuf)
+  "The form for the end of the data a generated field deserializer reading
+   from VBUF must stay below: *DESERIALIZER-LIMIT*, or the length of VBUF."
+  (or *deserializer-limit* `(length ,vbuf)))
+
+(defun generate-field-deserializer (message field vbuf vidx &optional vstruct)
   "Generate a deserializer for a single field.
 
 Parameters:
@@ -1038,36 +1056,77 @@ Parameters:
   FIELD: The field-descriptor of the field to deserialize.
   VBUF: The symbol naming the buffer to deserialize from.
   VIDX: The symbol naming the index of the buffer to read from.
-  VLIM: The symbol naming the end of the data the field must fit in."
+  VSTRUCT: When non-nil, the symbol naming the pre-allocated message struct
+    to mutate directly."
   (let* (non-repeated-slot
          repeated-slot
+         (lisp-type (proto-class message))
          (class (proto-class field))
          (kind (proto-kind field))
          (index (proto-index field))
          (lazy-p (proto-lazy-p field))
-         (temp (fintern (string (proto-internal-field-name field))))
+         (temp (if (or vstruct (eq kind :extends))
+                   (gensym (string (proto-internal-field-name field)))
+                   (fintern (string (proto-internal-field-name field)))))
          (oneof-offset (proto-oneof-offset field)))
     (cond ((eq (proto-label field) :repeated)
-           (setf repeated-slot (list field temp))
-           (multiple-value-bind (deserializer tag list?)
-               (generate-repeated-field-deserializer
-                class kind index lazy-p vbuf vidx vlim temp)
-             (if deserializer
-                 (if list?
-                     (return-from generate-field-deserializer
-                       (values tag deserializer
-                               non-repeated-slot repeated-slot))
-                     (return-from generate-field-deserializer
-                       (values (list tag) (list deserializer)
-                               non-repeated-slot repeated-slot)))
-                 (unknown-field-type class field message))))
+           (let ((direct-vector-p (and vstruct
+                                       (eq (proto-container field) :vector)
+                                       (not (eq kind :extends)))))
+             (unless direct-vector-p
+               (setf repeated-slot (list field temp)))
+             (multiple-value-bind (deserializer tag list?)
+                 (generate-repeated-field-deserializer
+                  class kind index lazy-p vbuf vidx
+                  (if direct-vector-p
+                      (let ((*package* (symbol-package lisp-type)))
+                        `(,(fintern "~A-~A" lisp-type (proto-internal-field-name field))
+                          ,vstruct))
+                      temp)
+                  :direct-vector-p direct-vector-p)
+               (if deserializer
+                   (if list?
+                       (return-from generate-field-deserializer
+                         (values tag deserializer
+                                 non-repeated-slot repeated-slot))
+                       (return-from generate-field-deserializer
+                         (values (list tag) (list deserializer)
+                                 non-repeated-slot repeated-slot)))
+                   (unknown-field-type class field message)))))
+          ;; Non-repeated (including oneof and map) field with direct struct mutation.
+          (vstruct
+           (let ((accessor (if (eq kind :extends)
+                               (proto-external-field-name field)
+                               (proto-slot-function-name
+                                lisp-type (proto-external-field-name field) :get))))
+             (if (eq kind :map)
+                 (multiple-value-bind (deserializer tag)
+                     (generate-non-repeated-field-deserializer
+                      class kind index lazy-p vbuf vidx temp :direct-map-p t)
+                   (unless deserializer
+                     (unknown-field-type class field message))
+                   (return-from generate-field-deserializer
+                     (values (list tag)
+                             (list `(let ((,temp (,accessor ,vstruct)))
+                                      ,deserializer))
+                             nil nil)))
+                 (multiple-value-bind (deserializer tag)
+                     (generate-non-repeated-field-deserializer
+                      class kind index lazy-p vbuf vidx temp
+                      :value-consumer
+                      (lambda (val)
+                        `((setf (,accessor ,vstruct) ,val))))
+                   (unless deserializer
+                     (unknown-field-type class field message))
+                   (return-from generate-field-deserializer
+                     (values (list tag) (list deserializer) nil nil))))))
           ;; If this field is contained in a oneof, we need to put the value in the
           ;; proper slot in the one-of data struct.
           (oneof-offset
            (let ((oneof-val (gensym "ONEOF-VAL")))
              (multiple-value-bind (deserializer tag)
                  (generate-non-repeated-field-deserializer
-                  class kind index lazy-p vbuf vidx vlim oneof-val)
+                  class kind index lazy-p vbuf vidx oneof-val)
                (when deserializer
                  (setf deserializer
                        `(let ((,oneof-val))
@@ -1077,12 +1136,12 @@ Parameters:
                  (return-from generate-field-deserializer
                    (values (list tag) (list deserializer) nil nil temp)))
                (unknown-field-type class field message))))
-          ;; Non-repeated field.
+          ;; Non-repeated field (constructor keyword argument path).
           (t
            (setf non-repeated-slot temp)
            (multiple-value-bind (deserializer tag)
                (generate-non-repeated-field-deserializer
-                class kind index lazy-p vbuf vidx vlim temp)
+                class kind index lazy-p vbuf vidx temp)
              (if deserializer
                  (return-from generate-field-deserializer
                    (values (list tag) (list deserializer)
@@ -1090,7 +1149,7 @@ Parameters:
                  (unknown-field-type class field message)))))))
 
 (defun generate-repeated-field-deserializer
-    (class kind index lazy-p vbuf vidx vlim dest)
+    (class kind index lazy-p vbuf vidx dest &key direct-vector-p)
   "Returns three values: The first is a (list of) s-expressions that deserializes the
 specified object to dest and updates vidx to the new index. The second is (list of)
 tag(s) of this field. The third is true if and only if lists are being returned.
@@ -1102,15 +1161,26 @@ Parameters:
   LAZY-P: True if and only if the field is lazy.
   VBUF: The buffer to read from.
   VIDX: The index of the buffer to read from & to update.
-  VLIM: The end of the data the field must fit in.
-  DEST: The symbol name for the destination of deserialized data."
+  DEST: The symbol or accessor form for the destination of deserialized data.
+  DIRECT-VECTOR-P: When true, DEST evaluates to a pre-allocated adjustable
+    fill-pointer vector to append to directly."
   (let ((msg (and class
                   (not (scalarp class))
                   (or (find-message-descriptor class)
                       (find-enum-descriptor class)
-                      (find-map-descriptor class)))))
+                      (find-map-descriptor class))))
+        (elem-type (pick-vector-element-type class))
+        (vlim (deserializer-limit-form vbuf)))
     (flet ((call-deserializer (msg vbuf start end &optional (end-tag 0))
-             (call-pseudo-method :deserialize msg vbuf start end end-tag)))
+             `(with-recursion-depth-limit
+                ,(call-pseudo-method :deserialize msg vbuf start end end-tag)))
+           (emit-push (val-form)
+             (if direct-vector-p
+                 (with-gensyms (vec)
+                   `(let ((,vec ,dest))
+                      (declare (type (vector ,elem-type) ,vec))
+                      (vector-push-extend ,val-form ,vec)))
+                 `(push ,val-form ,dest))))
       (cond ((scalarp class)
              (let* ((tag (make-tag class index))
                     (packed-tag (when (packed-type-p class)
@@ -1118,18 +1188,18 @@ Parameters:
                     (non-packed-form `(multiple-value-bind (val next-index)
                                           (deserialize-scalar ',class ,vbuf ,vidx ,vlim)
                                         (setq ,vidx next-index)
-                                        (push val ,dest)))
-                    (packed-form `(multiple-value-bind (x idx)
-                                      (deserialize-packed ',class ,vbuf ,vidx ,vlim)
-                                    (setq ,vidx idx)
-                                    ;; The reason for nreversing here is that a field that
-                                    ;; is repeated+packed may be transmitted as several
-                                    ;; runs of packed values interleaved with other fields,
-                                    ;; and it might even be possible to send an occurrence
-                                    ;; of the field as non-packed, but I'm not sure.
-                                    ;; The final NREVERSE is going to put everything right.
-                                    ;; Not efficient, but probably not a huge loss.
-                                    (setq ,dest (nreconc x ,dest)))))
+                                        ,(emit-push 'val)))
+                    (packed-form (if direct-vector-p
+                                     `(setq ,vidx
+                                            (deserialize-packed-into-vector
+                                             ',class ,vbuf ,vidx ,dest ,vlim))
+                                     `(multiple-value-bind (x idx)
+                                          (deserialize-packed ',class ,vbuf ,vidx ,vlim)
+                                        (setq ,vidx idx)
+                                        ;; Packed runs and unpacked elements may be interleaved on
+                                        ;; the wire; DEST accumulates elements in reverse order so
+                                        ;; the final NREVERSE restores wire order.
+                                        (setq ,dest (nreconc x ,dest))))))
                (if packed-tag
                    (values
                     (list non-packed-form packed-form)
@@ -1144,7 +1214,7 @@ Parameters:
                                 ,(call-deserializer
                                   msg vbuf vidx vlim tag2)
                               (setq ,vidx end)
-                              (push obj ,dest))
+                              ,(emit-push 'obj))
                            tag1))
                  (values `(multiple-value-bind (payload-len payload-start)
                               (decode-uint32 ,vbuf ,vidx ,vlim)
@@ -1158,11 +1228,9 @@ Parameters:
                                  ;; If this field is declared lazy, then don't deserialize.
                                  ;; Instead, create a new message with %%BYTES field set to
                                  ;; the bytes on the wire.
-                                 `(push (make-message-with-bytes
-                                         ',class (subseq ,vbuf payload-start ,vidx))
-                                        ,dest)
-                                 `(push ,(call-deserializer msg vbuf 'payload-start vidx)
-                                        ,dest)))
+                                 (emit-push `(make-message-with-bytes
+                                              ',class (subseq ,vbuf payload-start ,vidx)))
+                                 (emit-push (call-deserializer msg vbuf 'payload-start vidx))))
                          (make-wire-tag $wire-type-string index))))
             ((typep msg 'enum-descriptor)
              (let* ((tag (make-wire-tag $wire-type-varint index))
@@ -1171,26 +1239,27 @@ Parameters:
                                           (deserialize-enum
                                            '(,@(enum-descriptor-values msg)) ,vbuf ,vidx ,vlim)
                                         (setq ,vidx idx)
-                                        (push x ,dest)))
-                    (packed-form `(multiple-value-bind (x idx)
-                                      (deserialize-packed-enum
-                                       '(,@(enum-descriptor-values msg))
-                                       ,vbuf ,vidx ,vlim)
-                                    (setq ,vidx idx)
-                                    ;; The reason for nreversing here is that a field that
-                                    ;; is repeated+packed may be transmitted as several
-                                    ;; runs of packed values interleaved with other fields,
-                                    ;; and it might even be possible to send an occurrence
-                                    ;; of the field as non-packed, but I'm not sure.
-                                    ;; The final NREVERSE is going to put everything right.
-                                    ;; Not efficient, but probably not a huge loss.
-                                    (setq ,dest (nreconc x ,dest)))))
+                                        ,(emit-push 'x)))
+                    (packed-form (if direct-vector-p
+                                     `(setq ,vidx
+                                            (deserialize-packed-enum-into-vector
+                                             '(,@(enum-descriptor-values msg))
+                                             ,vbuf ,vidx ,dest ,vlim))
+                                     `(multiple-value-bind (x idx)
+                                          (deserialize-packed-enum
+                                           '(,@(enum-descriptor-values msg))
+                                           ,vbuf ,vidx ,vlim)
+                                        (setq ,vidx idx)
+                                        ;; Packed runs and unpacked elements may be interleaved on
+                                        ;; the wire; DEST accumulates elements in reverse order so
+                                        ;; the final NREVERSE restores wire order.
+                                        (setq ,dest (nreconc x ,dest))))))
                (values (list non-packed-form packed-form)
                        (list tag packed-tag)
                        t)))))))
 
 (defun generate-non-repeated-field-deserializer
-    (class kind index lazy-p vbuf vidx vlim dest)
+    (class kind index lazy-p vbuf vidx dest &key direct-map-p value-consumer)
   "Returns two values: The first is lisp code that deserializes the specified object
    to dest and updates vidx to the new index. The second is the tag of this field.
 
@@ -1201,77 +1270,97 @@ Parameters:
   LAZY-P: True if and only if the field is lazy.
   VBUF: The buffer to read from.
   VIDX: The index of the buffer to read from & to update.
-  VLIM: The end of the data the field must fit in.
-  DEST: The symbol name for the destination of deserialized data."
+  DEST: The symbol name for the destination of deserialized data.
+  DIRECT-MAP-P: True when DEST is already bound to the map slot's hash-table.
+  VALUE-CONSUMER: Optional function of one argument (the symbol holding the
+    decoded value) returning a list of forms to consume the decoded value."
   (let ((msg (and class
                   (not (scalarp class))
                   (or (find-message-descriptor class)
                       (find-enum-descriptor class)
-                      (find-map-descriptor class)))))
+                      (find-map-descriptor class))))
+        (vlim (deserializer-limit-form vbuf)))
     (flet ((call-deserializer (msg vbuf start end &optional (end-tag 0))
-             (call-pseudo-method :deserialize msg vbuf start end end-tag)))
+             `(with-recursion-depth-limit
+                ,(call-pseudo-method :deserialize msg vbuf start end end-tag)))
+           (emit-mv-decode (decode-form)
+             (if value-consumer
+                 (let ((next-idx (gensym "NEXT-INDEX")))
+                   `(multiple-value-bind (,dest ,next-idx)
+                        ,decode-form
+                      (setq ,vidx ,next-idx)
+                      ,@(funcall value-consumer dest)))
+                 `(multiple-value-setq (,dest ,vidx)
+                                       ,decode-form))))
       (cond ((scalarp class)
              (values
-              `(multiple-value-setq (,dest ,vidx)
-                 (deserialize-scalar ',class ,vbuf ,vidx ,vlim))
+              (emit-mv-decode `(deserialize-scalar ',class ,vbuf ,vidx ,vlim))
               (make-tag class index)))
             ((typep msg 'message-descriptor)
              (if (eq kind :group)
                  (let ((tag1 (make-wire-tag $wire-type-start-group index))
                        (tag2 (make-wire-tag $wire-type-end-group index)))
                    (values
-                    `(multiple-value-setq (,dest ,vidx)
-                       ,(call-deserializer
-                         msg vbuf vidx vlim tag2))
+                    (emit-mv-decode
+                     (call-deserializer
+                      msg vbuf vidx vlim tag2))
                     tag1))
-                 (values
-                  `(multiple-value-bind (payload-len payload-start)
-                       (decode-uint32 ,vbuf ,vidx ,vlim)
-                     (check-limit payload-start payload-len ,vlim)
-                     (setq ,vidx (+ payload-start payload-len))
-                     ;; If this field is declared lazy, then don't deserialize.
-                     ;; Instead, create a new message with %%BYTES field set to
-                     ;; the bytes on the wire.
-                     ,(if lazy-p
-                          `(setq ,dest (make-message-with-bytes
-                                        ',class (subseq ,vbuf payload-start ,vidx)))
-                          `(setq ,dest ,(call-deserializer msg vbuf 'payload-start vidx))))
-                  (make-wire-tag $wire-type-string index))))
+                 (let ((decode-expr
+                         (if lazy-p
+                             `(make-message-with-bytes
+                               ',class (subseq ,vbuf payload-start ,vidx))
+                             (call-deserializer msg vbuf 'payload-start vidx))))
+                   (values
+                    `(multiple-value-bind (payload-len payload-start)
+                         (decode-uint32 ,vbuf ,vidx ,vlim)
+                       (check-limit payload-start payload-len ,vlim)
+                       (setq ,vidx (+ payload-start payload-len))
+                       ;; If this field is declared lazy, then don't deserialize.
+                       ;; Instead, create a new message with %%BYTES field set to
+                       ;; the bytes on the wire.
+                       ,(if value-consumer
+                            `(let ((,dest ,decode-expr))
+                               ,@(funcall value-consumer dest))
+                            `(setq ,dest ,decode-expr)))
+                    (make-wire-tag $wire-type-string index)))))
             ((typep msg 'enum-descriptor)
              (values
-              `(multiple-value-setq (,dest ,vidx)
-                 (deserialize-enum '(,@(enum-descriptor-values msg)) ,vbuf ,vidx ,vlim))
+              (emit-mv-decode
+               `(deserialize-enum '(,@(enum-descriptor-values msg)) ,vbuf ,vidx ,vlim))
               (make-wire-tag $wire-type-varint index)))
             ((typep msg 'map-descriptor)
              (values
               `(progn
-                 ;; If ,dest points to the "unset" placeholder, make a new hash-table.
-                 (unless (typep ,dest 'hash-table)
-                   (setq ,dest
-                         (make-hash-table :test #',(if (eql (proto-key-type msg) 'string)
-                                                       'equal
-                                                       'eq))))
-                 ;; TODO(benkuehnert): val-data should be the default value
-                 ;; of ,key-type instead of nil.
-                 (let (val-data map-tag map-len key-data start map-end)
+                 ,@(unless direct-map-p
+                     ;; If ,dest points to the "unset" placeholder, make a new hash-table.
+                     `((unless (typep ,dest 'hash-table)
+                         (setq ,dest
+                               (make-hash-table :test #',(if (eql (proto-key-type msg) 'string)
+                                                             'equal
+                                                             'eql))))))
+                 (let ((val-data ,(get-default-form (proto-value-type msg)
+                                                    nil nil
+                                                    (proto-value-kind msg)))
+                       map-tag map-len key-data start map-end)
                    (multiple-value-setq (map-len ,vidx)
-                     (decode-uint32 ,vbuf ,vidx ,vlim))
+                                        (decode-uint32 ,vbuf ,vidx ,vlim))
                    (setq start ,vidx)
                    (check-limit start map-len ,vlim)
                    ;; Entries are decoded with the end of the map entry as their limit.
                    (setq map-end (+ map-len start))
                    (loop
-                     (when (= ,vidx map-end)
+                     (when (>= ,vidx map-end)
                        (setf (gethash key-data ,dest) val-data)
                        (return))
                      (multiple-value-setq (map-tag ,vidx)
-                       (decode-uint32 ,vbuf ,vidx map-end))
+                                          (decode-uint32 ,vbuf ,vidx map-end))
                      (if (= 1 (ilogand (iash map-tag -3) +max-field-number+))
                          (multiple-value-setq (key-data ,vidx)
-                           (deserialize-scalar ',(proto-key-type msg) ,vbuf ,vidx map-end))
-                         ,(generate-non-repeated-field-deserializer
-                           (proto-value-type msg) (proto-value-kind msg)
-                           2 nil vbuf vidx 'map-end 'val-data)))))
+                                              (deserialize-scalar ',(proto-key-type msg) ,vbuf ,vidx map-end))
+                         ,(let ((*deserializer-limit* 'map-end))
+                            (generate-non-repeated-field-deserializer
+                             (proto-value-type msg) (proto-value-kind msg)
+                             2 nil vbuf vidx 'val-data))))))
               (make-wire-tag $wire-type-string index)))))))
 
 (defun slot-value-to-slot-name-symbol (slot-value)
@@ -1283,6 +1372,17 @@ Parameters:
         (intern (subseq (symbol-name slot-value) 1)))))
 
 
+(defun repeated-vector-form (field list-form)
+  "Return a form that makes an adjustable fill-pointer vector for FIELD holding
+   the elements of LIST-FORM."
+  (with-gensyms (data)
+    `(let ((,data ,list-form))
+       (make-array (length ,data)
+                   :element-type ',(pick-vector-element-type (proto-type field))
+                   :adjustable t
+                   :fill-pointer (length ,data)
+                   :initial-contents ,data))))
+
 (defmacro make-deserializer (message-name)
   "Create the deserializer for a message.
 Parameters:
@@ -1293,7 +1393,8 @@ Parameters:
 (defun generate-deserializer (message &key (name message) constructor
                                       (missing-value :%unset)
                                       (skip-fields nil)
-                                      (include-fields :all))
+                                      (include-fields :all)
+                                      (direct-struct-p nil direct-struct-p-supplied-p))
   "Generate a 'deserialize' method for the given message descriptor.
  Parameters:
   MESSAGE: The message-descriptor to make a deserializer for.
@@ -1301,31 +1402,50 @@ Parameters:
   CONSTRUCTOR: The constructor to use when making the object.
   MISSING-VALUE: The value to set a field to if not found while deserializing.
   SKIP-FIELDS: Fields to skip while deserializing.
-  INCLUDE-FIELDS: Fields to include while deserializing."
-  (let ((vbuf (gensym "BUFFER"))
-        (vidx (gensym "INDEX"))
-        (vlim (gensym "LIMIT"))
-        (vendtag (gensym "ENDTAG"))
-        (skipped-bytes-tuple (gensym "SKIPPED-BYTES-TUPLE"))
-        (old-index (gensym "OLD-INDEX"))
-        ;; Add oneof fields to the list of field descriptors, since we need to
-        ;; create a deserializer for each.
-        (fields (append (proto-fields message)
-                        (loop for oneof in (proto-oneofs message)
-                              append (coerce (oneof-descriptor-fields oneof)
-                                             'list))))
-        (save-skipped-bytes-p (or constructor skip-fields
-                                  (not (eq include-fields :all)))))
+  INCLUDE-FIELDS: Fields to include while deserializing.
+  DIRECT-STRUCT-P: When true (the default for structure-class messages
+    without a custom CONSTRUCTOR), allocate the struct at the start of the
+    deserializer and mutate slots directly."
+  (let* ((vbuf (gensym "BUFFER"))
+         (vidx (gensym "INDEX"))
+         (vlim (gensym "LIMIT"))
+         (vendtag (gensym "ENDTAG"))
+         (skipped-bytes-tuple (gensym "SKIPPED-BYTES-TUPLE"))
+         (old-index (gensym "OLD-INDEX"))
+         (lisp-type (proto-class message))
+         (lisp-class (find-class lisp-type nil))
+         (structure-message-p (if lisp-class
+                                  (typep lisp-class 'structure-class)
+                                  #-sbcl (and (get-constructor-name lisp-type) t)
+                                  #+sbcl nil))
+         (constructor-supplied-p (and constructor t))
+         (direct-struct-p (if direct-struct-p-supplied-p
+                              direct-struct-p
+                              (and (null constructor)
+                                   structure-message-p)))
+         (vstruct (when direct-struct-p (gensym "STRUCT")))
+         (hidden-constructor (when direct-struct-p
+                               (get-constructor-name lisp-type)))
+         ;; Add oneof fields to the list of field descriptors, since we need to
+         ;; create a deserializer for each.
+         (fields (append (proto-fields message)
+                         (loop for oneof in (proto-oneofs message)
+                               append (coerce (oneof-descriptor-fields oneof)
+                                              'list))))
+         (save-skipped-bytes-p (or constructor skip-fields
+                                   (not (eq include-fields :all)))))
     (when (null fields)
       (return-from generate-deserializer
         (def-pseudo-method :deserialize name
           `(,vbuf ,vidx ,vlim &optional (,vendtag 0))
           `((declare #.$optimize-serialization)
-            (declare (ignore ,vbuf ,vlim ,vendtag ,old-index))
-            (values (funcall (get-constructor-name
-                              ',(or (proto-alias-for message)
-                                    (proto-class message)))))
-            ,vidx))))
+            ,@(when hidden-constructor
+                `((declare (inline ,hidden-constructor))))
+            (declare (ignore ,vbuf ,vlim ,vendtag))
+            (values ,(if direct-struct-p
+                         `(,hidden-constructor)
+                         `(funcall (get-constructor-name ',lisp-type)))
+                    ,vidx)))))
     (with-collectors ((deserializers collect-deserializer)
                       ;; Nonrepeating slots
                       (nslots collect-nslot)
@@ -1346,7 +1466,8 @@ Parameters:
           (when (and (include-field field)
                      (not (skip-field field)))
             (multiple-value-bind (tags deserializers nslot rslot oneof-slot)
-                (generate-field-deserializer message field vbuf vidx vlim)
+                (let ((*deserializer-limit* vlim))
+                  (generate-field-deserializer message field vbuf vidx vstruct))
               (assert tags)
               (assert deserializers)
               (loop for tag in tags
@@ -1355,99 +1476,138 @@ Parameters:
                        (assert deserializer)
                        (collect-deserializer `((,tag) ,deserializer))
                        (cond ((and nslot (eq (proto-kind field) :extends))
-                              (collect-extended-nslot nslot))
+                              (collect-extended-nslot (list field nslot)))
                              (nslot (collect-nslot nslot))
                              ((and rslot (eq (proto-kind field) :extends))
-                              (collect-extended-rslot nslot))
+                              (collect-extended-rslot rslot))
                              (rslot (collect-rslot rslot))
                              (oneof-slot (collect-oneof-slot oneof-slot))))))))
-      (let* ((rslots  (delete-duplicates rslots :key #'first))
+      (let* ((rslots           (delete-duplicates rslots :key #'first))
+             (extended-rslots  (delete-duplicates extended-rslots :key #'first))
              (extended-rfields (mapcar #'first  extended-rslots))
              (extended-rtemps  (mapcar #'second extended-rslots))
              (extended-nslots  (delete-duplicates extended-nslots :key #'first))
-             (rfields (mapcar #'first  rslots))
-             (rtemps  (mapcar #'second rslots))
+             (extended-nfields (mapcar #'first  extended-nslots))
+             (extended-ntemps  (mapcar #'second extended-nslots))
+             (rfields          (mapcar #'first  rslots))
+             (rtemps           (mapcar #'second rslots))
              (oneof-slots (delete-duplicates oneof-slots :test #'string= :key #'symbol-name))
-             (lisp-type (or (proto-alias-for message) (proto-class message)))
-             (lisp-class (find-class lisp-type nil))
              (constructor
               (or constructor
-                  (when (typep lisp-class 'structure-class)
+                  (when (and (not direct-struct-p)
+                             structure-message-p)
                     (let ((*package* (symbol-package lisp-type)))
                       (fintern "MAKE-~A" lisp-type))))))
-        ;; assume that 'define-proto' named it so
-        ;; Lacking a portable way to construct a structure with explicit disregard for whether
-        ;; any field must be initialized, we defer calling the constructor until all fields have
-        ;; been accumulated. This unfortunately requires a local variable for the tentative value
-        ;; of each field. In SBCL there is a workaround for this that would allow the object
-        ;; to be created in advance of filling in the slots, but it's not clear that it would go
-        ;; any faster. It would, however, need potentially fewer local vars, therefore less stack space.
         (def-pseudo-method :deserialize name
           `(,vbuf ,vidx ,vlim &optional (,vendtag 0) &aux tag)
           `((declare ,$optimize-serialization)
-            (declare ,@(if constructor `((inline ,constructor)))
+            (declare ,@(cond (hidden-constructor `((inline ,hidden-constructor)))
+                             (constructor `((inline ,constructor))))
                      (type array-index ,vidx ,vlim))
             (block :deserialize-function
-              (let (,@(loop for slot in nslots
+              (let (,@(when direct-struct-p
+                            `((,vstruct (,hidden-constructor))))
+                    ,@(loop for slot in nslots
+                            collect `(,slot ,missing-value))
+                    ,@(loop for slot in extended-ntemps
                             collect `(,slot ,missing-value))
                     ,@(loop for oneof-slot in oneof-slots
                             collect `(,oneof-slot (make-oneof)))
                     (,old-index ,vidx)
-                    ,@extended-nslots
                     ,@extended-rtemps
                     ,@rtemps
                     ,skipped-bytes-tuple)
-                ,(when save-skipped-bytes-p `(declare (ignore ,old-index)))
+                ,@(when direct-struct-p
+                    `((declare (type ,lisp-type ,vstruct))))
+                ,(if save-skipped-bytes-p
+                     `(declare (ignore ,old-index))
+                     `(declare (type array-index ,old-index)))
                 (loop
+                  ,@(unless save-skipped-bytes-p
+                      `((setf ,old-index ,vidx)))
                   (multiple-value-setq (tag ,vidx)
-                    (if (i< ,vidx ,vlim) (decode-uint32 ,vbuf ,vidx ,vlim) (values 0 ,vidx)))
+                                       (if (i< ,vidx ,vlim) (decode-uint32 ,vbuf ,vidx ,vlim) (values 0 ,vidx)))
                   (when (i= tag ,vendtag)
                     (return-from :deserialize-function
-                      (values
-                       ;; We may have skipped bytes we have to save to the structure
-                       ;; after we cons it.
-                       (let ((struct
-                              (,@(if constructor (list constructor)
-                                     `(funcall (get-constructor-name ',lisp-type)))
-                               ;; oneofs
-                               ,@(loop for temp in oneof-slots
-                                       for mtemp = (slot-value-to-slot-name-symbol temp)
-                                       nconc (list (intern (string mtemp) :keyword) temp))
-                               ;; nonrepeating slots
-                               ,@(loop for temp in nslots
-                                       for mtemp = (slot-value-to-slot-name-symbol temp)
-                                       nconc (list (intern (string mtemp) :keyword) temp))
-                               ;; repeating slots
-                               ,@(loop for field in rfields
-                                       for temp in rtemps
-                                       for mtemp = (slot-value-to-slot-name-symbol temp)
-                                       for conversion = (if (eq :vector (proto-container field))
-                                                            `(coerce (nreverse ,temp) 'vector)
-                                                            `(nreverse ,temp))
-                                       nconc `(,(intern (string mtemp) :keyword)
-                                               ,(if missing-value
-                                                    `(if ,temp
-                                                         ,conversion
-                                                         ,missing-value)
-                                                    conversion))))))
-                         (when (message-p struct)
-                           ,(when extended-rfields
-                              `(,@(loop for field in extended-rfields
-                                        for temp in extended-rtemps
-                                        for mtemp = (slot-value-to-slot-name-symbol temp)
-                                        for conversion = (if (eq :vector (proto-container field))
-                                                             `(coerce (nreverse ,temp) 'vector)
-                                                             `(nreverse ,temp))
-                                        nconc `(when ,temp (setf (,mtemp struct) ,conversion)))))
-                           ,(when extended-nslots
-                              `(,@(loop for temp in extended-nslots
-                                        for mtemp = (slot-value-to-slot-name-symbol temp)
-                                        nconc `(when ,temp (setf (,mtemp struct) ,temp)))))
-                           (when ,skipped-bytes-tuple
-                             (setf (message-%%skipped-bytes struct)
-                                   (make-skipped-byte-vector ,skipped-bytes-tuple ,vbuf))))
-                         struct)
-                       ,vidx)))
+                      ,(if direct-struct-p
+                           `(progn
+                              ,@(loop for field in rfields
+                                      for temp in rtemps
+                                      for accessor
+                                        = (proto-slot-function-name
+                                           lisp-type (proto-external-field-name field) :get)
+                                      for conversion = (if (eq :vector (proto-container field))
+                                                           (repeated-vector-form
+                                                            field `(nreverse ,temp))
+                                                           `(nreverse ,temp))
+                                      collect `(when ,temp
+                                                 (setf (,accessor ,vstruct) ,conversion)))
+                              ,@(loop for field in extended-rfields
+                                      for temp in extended-rtemps
+                                      for field-name = (proto-external-field-name field)
+                                      for conversion = (if (eq :vector (proto-container field))
+                                                           (repeated-vector-form
+                                                            field `(nreverse ,temp))
+                                                           `(nreverse ,temp))
+                                      collect `(when ,temp
+                                                 (setf (,field-name ,vstruct) ,conversion)))
+                              (when ,skipped-bytes-tuple
+                                (setf (message-%%skipped-bytes ,vstruct)
+                                      (make-skipped-byte-vector ,skipped-bytes-tuple ,vbuf)))
+                              (values ,vstruct ,vidx))
+                           `(values
+                             ;; We may have skipped bytes we have to save to the structure
+                             ;; after we cons it.
+                             (let ((struct
+                                     (,@(if constructor (list constructor)
+                                            `(funcall (get-constructor-name ',lisp-type)))
+                                      ;; oneofs
+                                      ,@(loop for temp in oneof-slots
+                                              for mtemp = (slot-value-to-slot-name-symbol temp)
+                                              nconc (list (intern (string mtemp) :keyword) temp))
+                                      ;; nonrepeating slots
+                                      ,@(loop for temp in nslots
+                                              for mtemp = (slot-value-to-slot-name-symbol temp)
+                                              nconc (list (intern (string mtemp) :keyword) temp))
+                                      ;; repeating slots
+                                      ,@(loop for field in rfields
+                                              for temp in rtemps
+                                              for mtemp = (slot-value-to-slot-name-symbol temp)
+                                              for conversion
+                                                = (cond ((not (eq :vector (proto-container field)))
+                                                         `(nreverse ,temp))
+                                                        ;; Custom constructors get a simple-vector.
+                                                        (constructor-supplied-p
+                                                         `(coerce (nreverse ,temp) 'vector))
+                                                        (t
+                                                         (repeated-vector-form
+                                                          field `(nreverse ,temp))))
+                                              nconc `(,(intern (string mtemp) :keyword)
+                                                      ,(if missing-value
+                                                           `(if ,temp
+                                                                ,conversion
+                                                                ,missing-value)
+                                                           conversion))))))
+                               (when (message-p struct)
+                                 ,@(loop for field in extended-rfields
+                                         for temp in extended-rtemps
+                                         for field-name = (proto-external-field-name field)
+                                         for conversion = (if (eq :vector (proto-container field))
+                                                              (repeated-vector-form
+                                                               field `(nreverse ,temp))
+                                                              `(nreverse ,temp))
+                                         collect `(when ,temp
+                                                    (setf (,field-name struct) ,conversion)))
+                                 ,@(loop for field in extended-nfields
+                                         for temp in extended-ntemps
+                                         for field-name = (proto-external-field-name field)
+                                         collect `(unless (eq ,temp ,missing-value)
+                                                    (setf (,field-name struct) ,temp)))
+                                 (when ,skipped-bytes-tuple
+                                   (setf (message-%%skipped-bytes struct)
+                                         (make-skipped-byte-vector ,skipped-bytes-tuple ,vbuf))))
+                               struct)
+                             ,vidx))))
                   (case tag
                     ,@deserializers
                     (otherwise
@@ -1463,7 +1623,7 @@ Parameters:
    serialization bytes to return when deserializing.  Useful for passing an
    object through without ever needing to deserialize it."
   (let* ((desc (find-message-descriptor type :error-p t))
-         (message-name (or (proto-alias-for desc) (proto-class desc)))
+         (message-name (proto-class desc))
          (object (funcall (get-constructor-name message-name))))
     (setf (proto-%%bytes object) buffer)
     object))

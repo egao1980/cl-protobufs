@@ -27,7 +27,7 @@
 (defun clear-serialization-functions ()
   "Clear the optimized serialization functions."
   (dolist (msg '(map-proto val-message map-message
-                 map-enum nested-map))
+                 map-enum nested-map map-all map-all.inner-msg map-uint64))
     #-sbcl
     (setf (get `,msg :serialize) nil
           (get `,msg :deserialize) nil)
@@ -37,7 +37,7 @@
 (defun create-serialization-functions ()
   "Create the optimized serialization functions."
   (dolist (msg '(map-proto val-message map-message
-                 map-enum nested-map))
+                 map-enum nested-map map-all map-all.inner-msg map-uint64))
     (let ((message (find-message-descriptor msg :error-p t)))
       (eval (pi::generate-deserializer message))
       (eval (pi::generate-serializer message)))))
@@ -75,9 +75,7 @@
       (assert-false (has-field m 'map-field)))))
 
 (deftest descriptor-accessor-check (map-suite)
-  ;; TODO(b/186795342): 'cl-protobufs.map-test::map-test.map-proto.map-field
-  ;; should be exported.
-  (let* ((map-desc (find-map-descriptor 'cl-protobufs.map-test::map-test.map-proto.map-field)))
+  (let* ((map-desc (find-map-descriptor 'cl-protobufs.map-test:map-test.map-proto.map-field)))
     (assert-true map-desc)
     (assert-equal 'int32 (proto-key-type map-desc))
     (assert-equal 'string (proto-value-type map-desc))
@@ -205,6 +203,21 @@
       (assert-true (proto-equal test4 t4res)))
     (clear-serialization-functions)))
 
+(deftest optimized-deserialization-missing-value-test (map-suite)
+  (create-serialization-functions)
+  (unwind-protect
+       (let* ((bytes (make-array 16 :element-type '(unsigned-byte 8)
+                                    :initial-contents '(#x0a #x02 #x08 #x07
+                                                        #x12 #x02 #x08 #x08
+                                                        #x1a #x02 #x08 #x09
+                                                        #x22 #x02 #x08 #x0a)))
+              (res (deserialize-from-bytes 'map-all bytes)))
+         (assert-eq (values 0 t) (map-all.intmap-gethash 7 res))
+         (assert-equal (values "" t) (map-all.stringmap-gethash 8 res))
+         (assert-eq (values nil t) (map-all.msgmap-gethash 9 res))
+         (assert-eql (values :one t) (map-all.enummap-gethash 10 res)))
+    (clear-serialization-functions)))
+
 (deftest text-format-test (map-suite)
   (let* ((test1 (make-map-proto :strval "test" :intval 1))
          (submsg1 (make-val-message :strval "one"))
@@ -230,3 +243,51 @@
       (assert-true (proto-equal test2 (round-trip test2)))
       (assert-true (proto-equal test3 (round-trip test3)))
       (assert-true (proto-equal test4 (round-trip test4))))))
+
+(deftest map-entry-overshoot-test (map-suite)
+  ;; The entry is 4 octets long but its value (#x2a) lies past the end of
+  ;; the entry. Python protobuf rejects this as corrupt; so do we.
+  (let ((bytes (make-array 7 :element-type '(unsigned-byte 8)
+                             :initial-contents '(#x0a #x04 #x08 #x80 #x01 #x10 #x2a))))
+    (unwind-protect
+         (progn
+           (clear-serialization-functions)
+           (assert-condition cl-protobufs:decode-error
+                             (deserialize-from-bytes 'map-all bytes))
+           (create-serialization-functions)
+           (assert-condition cl-protobufs:decode-error
+                             (deserialize-from-bytes 'map-all bytes)))
+      (clear-serialization-functions))))
+
+;; Verify that integer maps use EQL so bignum keys (e.g. uint64 on 64-bit Lisps,
+;; uint32 > 2^31-1 on 32-bit-fixnum Lisps like ABCL) work across lookups and roundtrips.
+(deftest bignum-key-check (map-suite)
+  (let* ((k1 #xFFFFFFFFFFFFFFFF)
+         (k2 #x7FFFFFFFFFFFFFFF)
+         (fresh-k1 (parse-integer "18446744073709551615"))
+         (fresh-k2 (parse-integer "9223372036854775807"))
+         (msg (make-map-uint64)))
+    (assert-eql 'eql (hash-table-test (map-uint64.uint64map msg)))
+    (setf (map-uint64.uint64map-gethash k1 msg) "max-u64"
+          (map-uint64.uint64map-gethash k2 msg) "max-i64")
+    (assert-equal (values "max-u64" t) (map-uint64.uint64map-gethash fresh-k1 msg))
+    (assert-equal (values "max-i64" t) (map-uint64.uint64map-gethash fresh-k2 msg))
+    (unwind-protect
+         (dolist (optimized '(nil t))
+           (if optimized
+               (create-serialization-functions)
+               (clear-serialization-functions))
+           (let* ((bytes (serialize-to-bytes msg 'map-uint64))
+                  (roundtrip (deserialize-from-bytes 'map-uint64 bytes)))
+             (assert-eql 'eql (hash-table-test (map-uint64.uint64map roundtrip)))
+             (assert-true (proto-equal msg roundtrip))
+             (assert-equal (values "max-u64" t) (map-uint64.uint64map-gethash fresh-k1 roundtrip))
+             (assert-equal (values "max-i64" t) (map-uint64.uint64map-gethash fresh-k2 roundtrip))))
+      (clear-serialization-functions))
+    (let* ((text (with-output-to-string (s) (print-text-format msg :stream s)))
+           (roundtrip (with-input-from-string (s text)
+                        (parse-text-format 'map-uint64 :stream s))))
+      (assert-true (proto-equal msg roundtrip))
+      (assert-equal (values "max-u64" t) (map-uint64.uint64map-gethash fresh-k1 roundtrip)))
+    (map-uint64.uint64map-remhash fresh-k1 msg)
+    (assert-equal (values "" nil) (map-uint64.uint64map-gethash k1 msg))))

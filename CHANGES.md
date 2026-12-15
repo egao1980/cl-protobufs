@@ -1,5 +1,35 @@
 # cl-protobufs Release Notes
 
+## egao1980 fork 2.0.6
+
+*   Merged upstream `qitab/cl-protobufs` master (5d5664b).
+*   Kept the fork's decode bounds: every decoder takes a LIMIT and signals
+    `cl-protobufs:decode-error` (a `protobuf-error`) on truncated input or
+    data past END; upstream's length checks now signal it too.
+*   A map entry whose value lies past the end of the entry is rejected (as
+    Python protobuf does) instead of read.
+*   Vendored well-known types regenerated from protobuf 36 `.proto` files.
+*   ECL: the suite passes. Fixed on non-SBCL Lisps: ten-byte varints keep
+    64 bits, negative `sfixed64` and single floats decode, file descriptors
+    are found by bare file name, `enum-keywords` expands the enum type.
+
+## Unreleased
+
+*   **Breaking change**: Nested protobuf extensions are now qualified with
+    their enclosing message name (`<enclosing-message>.<field-name>`), matching
+    the naming convention for nested messages and enums. Top-level extensions
+    are unchanged. This prevents symbol and accessor collisions when multiple
+    messages in the same package define nested extensions with the same field
+    name.
+*   `define-extend` now merges extension field descriptors into the live
+    message descriptor at runtime rather than overwriting it with a
+    compile-time snapshot, preserving all extensions when independently
+    compiled `.proto` files extend the same base message.
+*   `protoc-gen-cl-pb` now skips generating `define-extend` forms, exports, and
+    extension ranges for unimplemented `message_set_wire_format = true`
+    extensions while continuing to generate the MessageSet message struct
+    itself.
+
 ## Version 3.1
 
 *   Change the name of the Lisp `protoc` plugin from `protoc-gen-lisp`

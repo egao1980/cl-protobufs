@@ -9,6 +9,8 @@
         #:clunit
         #:cl-protobufs.repeated-proto
         #:cl-protobufs)
+  (:local-nicknames (#:json #:cl-protobufs.json)
+                    (#:pi #:cl-protobufs.implementation))
   (:export :run))
 
 (in-package #:cl-protobufs.test.vector)
@@ -165,18 +167,27 @@ Parameters
     (pop (repeated-list-proto.repeated-int32 vector-proto))
     (assert-false (repeated-list-proto.has-repeated-int32 vector-proto))))
 
+;;; The next test tries to elicit a run-time type-error. Instead, the test would get
+;;; a compile-time error if *derive-function-types* is T, which would not signal the
+;;; thing in question at correct time for the test, and therefore count as a test failure
+;;; even though the compiler has already said "your code has a type-error". That seems
+;;; like it should count as good, but it doesn't. So set this at its default.
+#+sbcl (eval-when (:compile-toplevel) (setq sb-ext:*derive-function-types* nil))
+
 ;; Test that we properly type check a message when pushing into a repeated
 ;; field.
 (deftest test-message-type-checking (vector-suite)
   (let ((outer-proto (make-outer-proto)))
     ;; If you remove type-checking this won't work.
-    ;; todo(jgodbout): Find why ABCL isn't working...
-    #-(or opt abcl)
+    ;; Only SBCL (non-opt) treats (declare (type ...)) as a runtime assertion.
+    #-(or opt abcl ccl)
     (dolist (element (list nil 1 "a"))
       (handler-case
           (outer-proto.push-repeated-proto element outer-proto)
         (error (condition) (assert-true (typep condition 'type-error)))
-        (:no-error () (assert-fail "Should have received an error."))))
+        (:no-error (&rest values)
+          (declare (ignore values))
+          (assert-fail "Should have received an error."))))
     (assert-true (outer-proto.push-repeated-proto (make-repeated-proto) outer-proto))))
 
 
@@ -189,6 +200,14 @@ Parameters
     ;;  REPEATED-LIST-PROTO.LENGTH-OF-REPEATED-INT32
     (assert-eq (length-of-repeated-int32 vector-proto) 0)
     (assert-eq (length-of-repeated-int32 list-proto) 0)
+    (assert-condition protobuf-error
+      (repeated-proto.nth-repeated-int32 0 vector-proto))
+    (assert-condition protobuf-error
+      (repeated-list-proto.nth-repeated-int32 0 list-proto))
+    (assert-condition protobuf-error
+      (repeated-proto.nth-repeated-int32 -1 vector-proto))
+    (assert-condition protobuf-error
+      (repeated-list-proto.nth-repeated-int32 -1 list-proto))
     (loop for i from 0 to 9
           do
        (repeated-proto.push-repeated-int32 i vector-proto)
@@ -198,7 +217,15 @@ Parameters
     (loop for i from 0 to 9
           do
        (assert-eq (repeated-proto.nth-repeated-int32 i vector-proto) i)
-       (assert-eq (repeated-list-proto.nth-repeated-int32 (- 9 i) list-proto) i))))
+       (assert-eq (repeated-list-proto.nth-repeated-int32 (- 9 i) list-proto) i))
+    (assert-condition protobuf-error
+      (repeated-proto.nth-repeated-int32 10 vector-proto))
+    (assert-condition protobuf-error
+      (repeated-list-proto.nth-repeated-int32 10 list-proto))
+    (assert-condition protobuf-error
+      (repeated-proto.nth-repeated-int32 -1 vector-proto))
+    (assert-condition protobuf-error
+      (repeated-list-proto.nth-repeated-int32 -1 list-proto))))
 
 (deftest test-vector-merge-from (vector-suite)
   (let ((to-vector-proto (make-repeated-proto))
@@ -289,3 +316,104 @@ repeated_proto {
 "
         (with-output-to-string (s)
           (print-text-format outer-proto :stream s)))))
+
+(defun assert-fill-pointer-vector (expected vec)
+  "Assert that VEC is an adjustable fill-pointer vector with the elements of EXPECTED."
+  (assert-true (adjustable-array-p vec))
+  (assert-true (array-has-fill-pointer-p vec))
+  (assert-equalp (coerce expected 'vector) vec))
+
+(defun make-vector-test-proto ()
+  "Make a REPEATED-PROTO with unpacked and packed :vector fields set."
+  (let ((proto (make-repeated-proto)))
+    (dolist (i '(1 -2 3))
+      (push-repeated-int32 i proto)
+      (push-packed-int32s i proto))
+    (dolist (b '(nil t nil))
+      (push-repeated-bool b proto)
+      (push-packed-bools b proto))
+    proto))
+
+(defun check-vector-test-proto (proto)
+  "Check that PROTO matches MAKE-VECTOR-TEST-PROTO and its vectors can still grow."
+  (assert-fill-pointer-vector '(1 -2 3) (repeated-proto.repeated-int32 proto))
+  (assert-fill-pointer-vector '(1 -2 3) (repeated-proto.packed-int32s proto))
+  (assert-fill-pointer-vector '(nil t nil) (repeated-proto.repeated-bool proto))
+  (assert-fill-pointer-vector '(nil t nil) (repeated-proto.packed-bools proto))
+  (assert-equal (upgraded-array-element-type '(signed-byte 32))
+                (array-element-type (repeated-proto.repeated-int32 proto)))
+  (assert-equal (upgraded-array-element-type '(signed-byte 32))
+                (array-element-type (repeated-proto.packed-int32s proto)))
+  (assert-eql 4 (push-repeated-int32 4 proto)))
+
+(deftest test-vector-binary-roundtrip (vector-suite)
+  (let* ((proto (make-vector-test-proto))
+         (bytes (serialize-to-bytes proto))
+         ;; Field 15 (packed_int32s) interleaved as unpacked (120), packed (122), unpacked (120).
+         (interleaved (make-array 8 :element-type '(unsigned-byte 8)
+                                    :initial-contents '(120 1 122 2 2 3 120 4)))
+         (outer (make-outer-proto)))
+    (push-repeated-proto (make-vector-test-proto) outer)
+    (let ((outer-bytes (serialize-to-bytes outer)))
+      (check-vector-test-proto (deserialize-from-bytes 'repeated-proto bytes))
+      (assert-fill-pointer-vector
+       '(1 2 3 4)
+       (repeated-proto.packed-int32s
+        (deserialize-from-bytes 'repeated-proto interleaved)))
+      ;; Compiled serializer and deserializer.
+      (eval '(pi:make-serializer repeated-proto))
+      (eval '(pi:make-deserializer repeated-proto))
+      (eval '(pi:make-serializer outer-proto))
+      (eval '(pi:make-deserializer outer-proto))
+      (assert-equalp bytes (serialize-to-bytes proto))
+      (check-vector-test-proto (deserialize-from-bytes 'repeated-proto bytes))
+      (assert-fill-pointer-vector
+       '(1 2 3 4)
+       (repeated-proto.packed-int32s
+        (deserialize-from-bytes 'repeated-proto interleaved)))
+      (let ((decoded-outer (deserialize-from-bytes 'outer-proto outer-bytes)))
+        (assert-eql 1 (length-of-repeated-proto decoded-outer))
+        (check-vector-test-proto (nth-repeated-proto 0 decoded-outer))))))
+
+(deftest test-vector-text-format-roundtrip (vector-suite)
+  (let ((text (with-output-to-string (s)
+                (print-text-format (make-vector-test-proto) :stream s))))
+    (check-vector-test-proto
+     (with-input-from-string (s text)
+       (parse-text-format 'repeated-proto :stream s))))
+  (let ((proto (with-input-from-string
+                   (s "repeated_int32: [] repeated_int32: [1, -2] repeated_int32: 3
+                       repeated_bool: [false, true, false]")
+                 (parse-text-format 'repeated-proto :stream s))))
+    (assert-fill-pointer-vector '(1 -2 3) (repeated-proto.repeated-int32 proto))
+    (assert-fill-pointer-vector '(nil t nil) (repeated-proto.repeated-bool proto))))
+
+(deftest test-vector-json-roundtrip (vector-suite)
+  (let ((text (with-output-to-string (s)
+                (json:print-json (make-vector-test-proto) :stream s))))
+    (check-vector-test-proto
+     (with-input-from-string (s text)
+       (json:parse-json 'repeated-proto :stream s))))
+  (let ((proto (with-input-from-string
+                   (s "{\"repeatedInt32\": [], \"repeatedBool\": [false, true]}")
+                 (json:parse-json 'repeated-proto :stream s))))
+    (assert-fill-pointer-vector '() (repeated-proto.repeated-int32 proto))
+    (assert-fill-pointer-vector '(nil t) (repeated-proto.repeated-bool proto))))
+
+(deftest test-malformed-packed-vector-bounds (vector-suite)
+  (eval '(pi:make-deserializer repeated-proto))
+  ;; Field 15 (packed_int32s, tag 122): length 2, trailing byte #x80 has continuation bit set.
+  (let ((truncated-varint (make-array 4 :element-type '(unsigned-byte 8)
+                                        :initial-contents '(122 2 1 #x80)))
+        ;; Field 17 (packed_fixed32s, tag 138 = #x8a #x01): length 3 is not a multiple of 4.
+        (truncated-fixed32 (make-array 6 :element-type '(unsigned-byte 8)
+                                         :initial-contents '(#x8a #x01 3 1 2 3)))
+        (truncated-enum (make-array 3 :element-type '(unsigned-byte 8)
+                                      :initial-contents '(2 1 #x80)))
+        (enum-dest (make-array 0 :adjustable t :fill-pointer 0)))
+    (assert-condition protobuf-error
+      (deserialize-from-bytes 'repeated-proto truncated-varint))
+    (assert-condition protobuf-error
+      (deserialize-from-bytes 'repeated-proto truncated-fixed32))
+    (assert-condition protobuf-error
+      (pi::deserialize-packed-enum-into-vector nil truncated-enum 0 enum-dest))))

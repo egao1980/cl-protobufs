@@ -9,12 +9,11 @@
 
 #include <cstdint>
 #include <memory>
-#include <set>
 #include <string>
 #include <vector>
 
-#include <google/protobuf/descriptor.h>
 #include "enum.h"
+#include <google/protobuf/descriptor.h>
 #include <google/protobuf/io/printer.h>
 
 namespace google {
@@ -29,11 +28,16 @@ class MessageGenerator {
   // Generate the Lisp source code for the message and nested types.
   void Generate(io::Printer* printer);
 
+  // Returns true if this message or any nested message defines at least one
+  // extension that will be emitted (i.e. not a MessageSet extension).
+  bool HasEmittableExtensions() const;
+
+  // Generate the Lisp source code for extensions nested in this message and
+  // its nested messages.
+  void GenerateExtensions(io::Printer* printer);
+
   // Add symbols to be exported.
   void AddExports(std::vector<std::string>* exports);
-
-  // Add packages from Lisp type aliases to the set.
-  void AddPackages(std::set<std::string>* packages);
 
  private:
   const Descriptor* descriptor_;
@@ -42,8 +46,7 @@ class MessageGenerator {
   std::vector<std::unique_ptr<MessageGenerator>> nested_;
   std::vector<std::unique_ptr<EnumGenerator>> enums_;
 
-  void GenerateSource(io::Printer* printer, const std::string& lisp_name,
-                      const int32_t number);
+  void GenerateSource(io::Printer* printer, const std::string& lisp_name);
 
   MessageGenerator(const MessageGenerator&) = delete;
   MessageGenerator& operator=(const MessageGenerator&) = delete;

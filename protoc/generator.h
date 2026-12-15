@@ -13,7 +13,6 @@
 #include <vector>
 
 #include <google/protobuf/compiler/code_generator.h>
-#include <google/protobuf/descriptor.pb.h>
 
 namespace google {
 class FileDescriptor;
@@ -49,7 +48,7 @@ class LispGenerator : public compiler::CodeGenerator {
     return Edition::EDITION_PROTO2;
   }
 
-  Edition GetMaximumEdition() const override { return Edition::EDITION_2024; }
+  Edition GetMaximumEdition() const override { return Edition::EDITION_2026; }
 
  private:
   LispGenerator(const LispGenerator&) = delete;

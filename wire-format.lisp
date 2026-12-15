@@ -41,10 +41,7 @@
                       ((string byte-vector) $wire-type-string)
                       ((boolean) $wire-type-varint)
                       ((float) $wire-type-32bit)
-                      ((double-float) $wire-type-64bit)
-                      ;; A few of our homegrown types
-                      ((symbol) $wire-type-string)
-                      ((date time datetime timestamp) $wire-type-64bit))))
+                      ((double-float) $wire-type-64bit))))
       (declare (type (unsigned-byte 3) tag-bits))
       (make-wire-tag tag-bits index))))
 
@@ -61,10 +58,7 @@
                        ((string byte-vector) $wire-type-string)
                        ((boolean) $wire-type-varint)
                        ((float) $wire-type-32bit)
-                       ((double-float) $wire-type-64bit)
-                       ;; A few of our homegrown types
-                       ((symbol) $wire-type-string)
-                       ((date time datetime timestamp) $wire-type-64bit))))
+                       ((double-float) $wire-type-64bit))))
            `(ilogior ,type (iash ,index 3))))
         (t form)))
 
@@ -134,7 +128,7 @@
      (ecase type
        (uint32         (encode-uint32 (ldb (byte 32 0) val) buffer))
        (uint64         (encode-uint64 val buffer))
-       ;; Negative int32 is sign-extended to 64 bits: a ten-octet varint.
+       ;; Negative int32 values are sign-extended to a ten-byte varint.
        ((int32 int64)  (encode-int64 val buffer))
        (sint32         (encode-uint32 (zig-zag-encode32 val) buffer))
        (sint64         (encode-uint64 (zig-zag-encode64 val) buffer))
@@ -146,14 +140,7 @@
        (byte-vector    (encode-octets val buffer))
        (boolean        (encode-uint32 (if val 1 0) buffer))
        (float          (encode-single val buffer))
-       (double-float   (encode-double val buffer))
-       ;; A few of our homegrown types
-       (symbol
-        ;; XXX: This implementation is bad. Should write one uint32 for the sum of
-        ;; lengths of package-name and symbol-name plus 1, then the tokens.
-        (encode-string (lisp-symbol-string val) buffer))
-       ((date time datetime timestamp)
-        (encode-int64 val buffer))))))
+       (double-float   (encode-double val buffer))))))
 
 (defun get-scalar-encoder-form (type val buffer)
   "Returns a form that encodes a value VAL with type TYPE to buffer BUFFER."
@@ -230,10 +217,6 @@
       (cond (vectorp
              (assert (vectorp values))
              (loop for x across values
-                   ;; This is a work-around for a bug in a client library that
-                   ;; starts with 'Q' and should eventually be removed. The
-                   ;; caller should be supplying a sequence of numeric scalars.
-                   while x
                    do (iincf sum (funcall encoder x buffer))))
             (t
              (assert (listp values))
@@ -251,11 +234,10 @@
 ;; name?
 (define-compiler-macro serialize-packed (&whole form values type index buffer
                                          &optional (vectorp nil vectorp-supplied-p))
-  (if vectorp-supplied-p
-      (let ((encode (or (get-scalar-encoder-form type 'val buffer)
-                        (error 'unknown-type
-                               :format-control "No scalar encoder for ~S"
-                               :format-arguments (list type)))))
+  (let ((encode (and vectorp-supplied-p
+                     (typep vectorp 'boolean)
+                     (get-scalar-encoder-form type 'val buffer))))
+    (if encode
         ;; FIXME: probably should have ONCE-ONLY for BUFFER
         ;; [Same goes for a lot of the compiler macros]
         `(locally (declare #.$optimize-serialization)
@@ -268,18 +250,18 @@
                  (declare (fixnum sum))
                  (,(if vectorp 'dovector 'dolist) (val ,values) (iincf sum ,encode))
                  (assert (= sum payload-len))
-                 (i+ tag-len prefix-len payload-len)))))
-      form))
+                 (i+ tag-len prefix-len payload-len))))
+        form)))
 
 (defun-inline find-enum-value (name value-descriptors)
   "Find the enum value corresponding to NAME by searching for it in
    VALUE-DESCRIPTORS."
-  (declare (type keyword name))
-  (let* ((desc (find name value-descriptors :key #'enum-value-descriptor-name)))
+  (declare (type (or keyword sfixed32) name))
+  (let* ((desc (find name value-descriptors :key #'enum-value-descriptor-name :test #'eq)))
     (the sfixed32
-         (if desc
-             (enum-value-descriptor-value desc)
-             (parse-integer (cadr (split-string (symbol-name name))))))))
+         (cond (desc (enum-value-descriptor-value desc))
+               ((integerp name) name)
+               (t (parse-integer (cadr (split-string (symbol-name name)))))))))
 
 
 (defun-inline find-enum-name (value value-descriptors)
@@ -287,10 +269,10 @@
    VALUE-DESCRIPTORS."
   (declare (type sfixed32 value))
   (let* ((desc (find value value-descriptors :key #'enum-value-descriptor-value)))
-    (the keyword
+    (the (or keyword sfixed32)
          (if desc
              (enum-value-descriptor-name desc)
-             (kintern "~a-~a" "%UNDEFINED" value)))))
+             value))))
 
 (defun serialize-enum (name value-descriptors tag buffer)
   "Serializes the protobuf enum value corresponding to NAME (a keyword symbol)
@@ -303,7 +285,7 @@
   (locally (declare #.$optimize-serialization)
     (let ((val (find-enum-value name value-descriptors)))
       (declare (type (signed-byte 32) val))
-      ;; Enums encode like int32: negative values are sign-extended to 64 bits.
+      ;; Enums are encoded like int32: negative values take ten bytes.
       (i+ (encode-uint32 tag buffer) (encode-int64 val buffer)))))
 
 (defun serialize-packed-enum (names value-descriptors index buffer)
@@ -387,12 +369,10 @@
         (assert nil nil "The value doesn't fit into ~A bits" (* 2 fixnum-bits))))))
 
 
-;; TODO(jgodbout): Find all of the different instances of word-size
-;; for each language, make a defconstant for word-size, then use it.
 (defmacro check-limit (index size limit)
   "Signal a decode-error unless SIZE octets starting at INDEX fit below LIMIT.
    INDEX, SIZE and LIMIT must be variables or constants."
-  `(when (i> (i+ ,index ,size) ,limit)
+  `(when (> (+ ,index ,size) ,limit)
      (decode-past-limit ,index ,size ,limit)))
 
 (declaim (ftype (function ((simple-array (unsigned-byte 8) (*)) array-index array-index)
@@ -406,10 +386,11 @@
   (let ((word 0)
         (shift 0)
         (idx index))
-    (declare (type (unsigned-byte 64) word))
+    (declare (type (unsigned-byte 64) word)
+             (type array-index idx))
     (dotimes (i 10)
-      (when (i>= idx limit)
-        (decode-past-limit index (i+ (i- idx index) 1) limit))
+      (when (>= idx limit)
+        (decode-past-limit index (1+ (- idx index)) limit))
       (let ((byte (aref a idx)))
         (incf idx)
         (setf word
@@ -419,6 +400,8 @@
       (incf shift 7))
     (values word idx)))
 
+;; TODO(jgodbout): Find all of the different instances of word-size
+;; for each language, make a defconstant for word-size, then use it.
 (declaim (ftype (function ((simple-array (unsigned-byte 8) (*)) array-index
                            &optional array-index)
                           (values (unsigned-byte 64) array-index))
@@ -434,7 +417,7 @@
              (optimize (safety 0)))
     ;; A varint is at most ten octets: when that many remain below LIMIT no
     ;; per-octet check is needed.
-    (unless (i<= (i+ index 10) limit)
+    (unless (<= (+ index 10) limit)
       (return-from decode-varint (%decode-varint-near-limit a index limit)))
     (let ((shift 0)
           (idx index))
@@ -443,7 +426,8 @@
           (incf idx)
           (setf word
                 (logior (logand (ash (logand byte 127) (the (mod 64) shift))
-                                #+sbcl sb-ext:most-positive-word)
+                                #+sbcl sb-ext:most-positive-word
+                                #-sbcl #xFFFFFFFFFFFFFFFF)
                         word))
           (unless (logbitp 7 byte) (return)))
         (incf shift 7))
@@ -460,12 +444,23 @@
          (decode-fixed  (fintern "~A~A" 'decode-fixed bits))
          (decode-sfixed (fintern "~A~A" 'decode-sfixed bits))
          (bytes (/ bits 8))
+         ;; Accessors for the native fixed-width decoders.
+         (sap-ref #+sbcl (ecase bits
+                           (32 'sb-sys:sap-ref-32)
+                           (64 'sb-sys:sap-ref-64))
+                  #-sbcl nil)
+         (signed-sap-ref #+sbcl (ecase bits
+                                  (32 'sb-sys:signed-sap-ref-32)
+                                  (64 'sb-sys:signed-sap-ref-64))
+                         #-sbcl nil)
          ;; Given bits, can we use fixnums safely?
          (fixnump (<= bits (integer-length most-negative-fixnum)))
          (ldb (if fixnump 'ildb 'ldb))
          (ash (if fixnump 'iash 'ash))
-         (decf (if fixnump 'idecf 'decf))
+         (decf (if fixnump 'i- '-))
          (logior (if fixnump 'ilogior 'logior)))
+    ;; Each platform's expansion only uses some of these.
+    (declare (ignorable sap-ref signed-sap-ref ldb ash decf logior))
     `(progn
        (declaim (ftype (function ((simple-array (unsigned-byte 8) (*)) array-index
                                   &optional array-index)
@@ -483,8 +478,8 @@
          (declare #.$optimize-serialization)
          (multiple-value-bind (val new-index)
              (decode-varint buffer index limit)
+           ;; Use LDB, not ILDB: a ten-byte varint may not be a fixnum.
            ,(when (= bits 32)
-              ;; LDB, not ILDB: a ten-octet varint is a word, not a fixnum.
               `(setf val (ldb (byte ,bits 0) val)))
            (values val new-index)))
        (declaim (ftype (function ((simple-array (unsigned-byte 8) (*)) array-index
@@ -506,14 +501,18 @@
          (multiple-value-bind (val new-index)
              (decode-varint buffer index limit)
            (declare (type array-index new-index))
-           ;; Writers sign-extend a negative int32 to ten octets; older ones
-           ;; wrote five.  Keep the low 32 bits of either form, per the spec.
+           ;; A negative int32 may be written as five or ten bytes; keep the
+           ;; low 32 bits of either.
            ,(when (= bits 32)
-              ;; LDB, not ILDB: a ten-octet varint is a word, not a fixnum.
               `(setf val (ldb (byte ,bits 0) val)))
            (if (i= (ldb (byte 1 ,(1- bits)) val) 1)
                (values (the (signed-byte ,bits) (logior val ,(ash -1 bits))) new-index)
                (values val new-index))))
+       (declaim (ftype (function ((simple-array (unsigned-byte 8) (*)) array-index
+                                  &optional array-index)
+                                 (values (unsigned-byte ,bits) array-index))
+                       ,decode-fixed)
+                (inline ,decode-fixed))
        (defun ,decode-fixed (buffer index &optional (limit (length buffer)))
          ,(format
            nil
@@ -526,14 +525,23 @@
          (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
                   (array-index index limit))
          (check-limit index ,bytes limit)
+         #+(and sbcl (or arm64 x86-64))
+         (values (,sap-ref (sb-sys:vector-sap buffer) index)
+                 (i+ index ,bytes))
+         #-(and sbcl (or arm64 x86-64))
          ;; Eight bits at a time, least significant bits first
          (let ((val 0))
-           ,@(when fixnump `((declare (type fixnum val))))
+           (declare (type ,(if fixnump 'fixnum `(unsigned-byte ,bits)) val))
            (loop repeat ,bytes
                  for places fixnum upfrom 0 by 8
                  for byte fixnum = (prog1 (aref buffer index) (iincf index))
                  do (setq val (,logior val (,ash byte places))))
            (values val index)))
+       (declaim (ftype (function ((simple-array (unsigned-byte 8) (*)) array-index
+                                  &optional array-index)
+                                 (values (signed-byte ,bits) array-index))
+                       ,decode-sfixed)
+                (inline ,decode-sfixed))
        (defun ,decode-sfixed (buffer index &optional (limit (length buffer)))
          ,(format
            nil
@@ -546,19 +554,76 @@
          (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
                   (array-index index limit))
          (check-limit index ,bytes limit)
+         #+(and sbcl (or arm64 x86-64))
+         (values (,signed-sap-ref (sb-sys:vector-sap buffer) index)
+                 (i+ index ,bytes))
+         #-(and sbcl (or arm64 x86-64))
          ;; Eight bits at a time, least significant bits first
          (let ((val 0))
-           ,@(when fixnump `((declare (type fixnum val))))
+           (declare (type ,(if fixnump 'fixnum `(unsigned-byte ,bits)) val))
            (loop repeat ,bytes
                  for places fixnum upfrom 0 by 8
                  for byte fixnum = (prog1 (aref buffer index) (iincf index))
                  do (setq val (,logior val (,ash byte places))))
-           (when (i= (,ldb (byte 1 ,(1- bits)) val) 1)  ; sign bit set, so negative value
-             (,decf val ,(ash 1 bits)))
-           (values val index))))))
+           (if (i= (,ldb (byte 1 ,(1- bits)) val) 1)  ; sign bit set, so negative value
+               (values (,decf val ,(ash 1 bits)) index)
+               (values val index)))))))
 
 (generate-integer-decoders 32)
 (generate-integer-decoders 64)
+
+(declaim (ftype (function ((simple-array (unsigned-byte 8) (*)) array-index
+                           &optional array-index)
+                          (values single-float array-index))
+                decode-single)
+         (inline decode-single))
+(defun decode-single (buffer index &optional (limit (length buffer)))
+  "Decodes the next single float in BUFFER at the given INDEX.
+   Returns both the decoded value and the new index into BUFFER.
+   Signals a decode-error if the value runs past LIMIT.
+   Watch out, this function turns off all type checking and array bounds checking."
+  (declare #.$optimize-serialization)
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (array-index index limit))
+  (check-limit index 4 limit)
+  #+sbcl
+  (values (sb-sys:sap-ref-single (sb-sys:vector-sap buffer) index)
+          (i+ index 4))
+  ;; Eight bits at a time, least significant bits first
+  #-sbcl
+  (let ((bits 0))
+    (loop repeat 4
+          for places fixnum upfrom 0 by 8
+          for byte fixnum = (prog1 (aref buffer index) (iincf index))
+          do (setq bits (logior bits (ash byte places))))
+    (values (float-features:bits-single-float bits) index)))
+
+(declaim (ftype (function ((simple-array (unsigned-byte 8) (*)) array-index
+                           &optional array-index)
+                          (values double-float array-index))
+                decode-double)
+         (inline decode-double))
+(defun decode-double (buffer index &optional (limit (length buffer)))
+  "Decodes the next double float in BUFFER at the given INDEX.
+   Returns both the decoded value and the new index into BUFFER.
+   Signals a decode-error if the value runs past LIMIT.
+   Watch out, this function turns off all type checking and array bounds checking."
+  (declare #.$optimize-serialization)
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (array-index index limit))
+  (check-limit index 8 limit)
+  #+sbcl
+  (values (sb-sys:sap-ref-double (sb-sys:vector-sap buffer) index)
+          (i+ index 8))
+  #-sbcl
+  ;; Eight bits at a time, least significant bits first
+  (let ((val  0))
+    (declare (type (unsigned-byte 64) val))
+    (loop repeat 8
+          for places fixnum upfrom 0 by 8
+          for byte fixnum = (prog1 (aref buffer index) (iincf index))
+          do (setq val (logior val (ash byte places))))
+    (values (float-features:bits-double-float val) index)))
 
 ;; Deserialize the next object of type 'type'
 ;; FIXME: most of these are bad. QPX does not do much decoding,
@@ -593,44 +658,34 @@
                     (decode-uint32 buffer index limit)
                   (values (if (i= val 0) nil t) idx)))
       (float    (decode-single buffer index limit))
-      (double-float (decode-double buffer index limit))
-      ;; A few of our homegrown types
-      ((symbol)
-       ;; Note that this is consy, avoid it if possible
-       ;; XXX: This needn't cons. Just make strings displaced
-       ;; to the data buffer.
-       (multiple-value-bind (val idx)
-           (decode-string buffer index limit)
-         (values (make-lisp-symbol val) idx)))
-      ((date time datetime timestamp)
-       (decode-uint64 buffer index limit)))))
+      (double-float (decode-double buffer index limit)))))
 
 (define-compiler-macro deserialize-scalar (&whole form type buffer index
                                            &optional (limit nil limit-p))
   (let* ((limit (when limit-p (list limit)))
          (decoder
-          (case type
-            (int32    `(decode-int32 ,buffer ,index ,@limit))
-            (int64    `(decode-int64 ,buffer ,index ,@limit))
-            (uint32   `(decode-uint32 ,buffer ,index ,@limit))
-            (uint64   `(decode-uint64 ,buffer ,index ,@limit))
-            (sint32   `(multiple-value-bind (val idx)
-                           (decode-uint32 ,buffer ,index ,@limit)
-                         (values (zig-zag-decode32 val) idx)))
-            (sint64   `(multiple-value-bind (val idx)
-                           (decode-uint64 ,buffer ,index ,@limit)
-                         (values (zig-zag-decode64 val) idx)))
-            (fixed32  `(decode-fixed32 ,buffer ,index ,@limit))
-            (sfixed32 `(decode-sfixed32 ,buffer ,index ,@limit))
-            (fixed64  `(decode-fixed64 ,buffer ,index ,@limit))
-            (sfixed64 `(decode-sfixed64 ,buffer ,index ,@limit))
-            (string   `(decode-string ,buffer ,index ,@limit))
-            (byte-vector `(decode-octets ,buffer ,index ,@limit))
-            (boolean  `(multiple-value-bind (val idx)
-                           (decode-uint32 ,buffer ,index ,@limit)
-                         (values (if (i= val 0) nil t) idx)))
-            (float    `(decode-single ,buffer ,index ,@limit))
-            (double-float `(decode-double ,buffer ,index ,@limit)))))
+           (case type
+             (int32    `(decode-int32 ,buffer ,index ,@limit))
+             (int64    `(decode-int64 ,buffer ,index ,@limit))
+             (uint32   `(decode-uint32 ,buffer ,index ,@limit))
+             (uint64   `(decode-uint64 ,buffer ,index ,@limit))
+             (sint32   `(multiple-value-bind (val idx)
+                            (decode-uint32 ,buffer ,index ,@limit)
+                          (values (zig-zag-decode32 val) idx)))
+             (sint64   `(multiple-value-bind (val idx)
+                            (decode-uint64 ,buffer ,index ,@limit)
+                          (values (zig-zag-decode64 val) idx)))
+             (fixed32  `(decode-fixed32 ,buffer ,index ,@limit))
+             (sfixed32 `(decode-sfixed32 ,buffer ,index ,@limit))
+             (fixed64  `(decode-fixed64 ,buffer ,index ,@limit))
+             (sfixed64 `(decode-sfixed64 ,buffer ,index ,@limit))
+             (string   `(decode-string ,buffer ,index ,@limit))
+             (byte-vector `(decode-octets ,buffer ,index ,@limit))
+             (boolean  `(multiple-value-bind (val idx)
+                            (decode-uint32 ,buffer ,index ,@limit)
+                          (values (if (i= val 0) nil t) idx)))
+             (float    `(decode-single ,buffer ,index ,@limit))
+             (double-float `(decode-double ,buffer ,index ,@limit)))))
     (if decoder
         ;; The type declaration of BUFFER is essentially useless since these are
         ;; all out-of-line calls to unsafe functions, and we're not imparting any
@@ -774,7 +829,7 @@
     (multiple-value-bind (val idx)
         (decode-int32 buffer index limit)
       (let ((name (find-enum-name val value-descriptors)))
-        (values (the keyword name) idx)))))
+        (values (the (or keyword sfixed32) name) idx)))))
 
 (defun deserialize-packed-enum (value-descriptors buffer index
                                 &optional (limit (length buffer)))
@@ -804,6 +859,94 @@
               (collect-name (find-enum-name val value-descriptors))
               (setq idx nidx))))))))
 
+(defun deserialize-packed-into-vector (type buffer index dest
+                                       &optional (limit (length buffer)))
+  "Deserialize packed scalars of TYPE from BUFFER at INDEX, appending to DEST.
+   Returns the new index into BUFFER.
+   Signals a decode-error if the packed field runs past LIMIT."
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type array-index index limit)
+           (type vector dest))
+  (locally (declare #.$optimize-serialization)
+    (multiple-value-bind (len idx)
+        (decode-uint32 buffer index limit)
+      (declare (type (unsigned-byte 32) len)
+               (type array-index idx))
+      (check-limit idx len limit)
+      (let ((end (i+ idx len)))
+        (declare (type array-index end))
+        (macrolet ((read-loop (elem-type decode-form &optional count-shift)
+                     `(let ((vec dest))
+                        (declare (type (vector ,elem-type) vec))
+                        ,@(if count-shift
+                              (let ((elem-bytes (ash 1 (- count-shift))))
+                                `((unless (zerop (logand len ,(1- elem-bytes)))
+                                    (decode-error
+                                     "Packed fixed-width field length ~D is not a multiple of ~D"
+                                     len ,elem-bytes))
+                                  (let ((needed (i+ (fill-pointer vec)
+                                                    (ash len ,count-shift))))
+                                    (when (> needed (array-total-size vec))
+                                      (adjust-array vec needed)))))
+                              `((when (and (plusp len) (logbitp 7 (aref buffer (i- end 1))))
+                                  (decode-error "Truncated varint in packed field"))))
+                        (loop
+                          (when (>= idx end)
+                            (return-from deserialize-packed-into-vector idx))
+                          (multiple-value-bind (val nidx) ,decode-form
+                            (vector-push-extend val vec)
+                            (setq idx nidx))))))
+          (ecase type
+            (int32 (read-loop (signed-byte 32) (decode-int32 buffer idx end)))
+            (int64 (read-loop (signed-byte 64) (decode-int64 buffer idx end)))
+            (uint32 (read-loop (unsigned-byte 32) (decode-uint32 buffer idx end)))
+            (uint64 (read-loop (unsigned-byte 64) (decode-uint64 buffer idx end)))
+            (sint32 (read-loop (signed-byte 32)
+                               (multiple-value-bind (val nidx)
+                                   (decode-uint32 buffer idx end)
+                                 (values (zig-zag-decode32 val) nidx))))
+            (sint64 (read-loop (signed-byte 64)
+                               (multiple-value-bind (val nidx)
+                                   (decode-uint64 buffer idx end)
+                                 (values (zig-zag-decode64 val) nidx))))
+            (fixed32 (read-loop (unsigned-byte 32) (decode-fixed32 buffer idx end) -2))
+            (sfixed32 (read-loop (signed-byte 32) (decode-sfixed32 buffer idx end) -2))
+            (fixed64 (read-loop (unsigned-byte 64) (decode-fixed64 buffer idx end) -3))
+            (sfixed64 (read-loop (signed-byte 64) (decode-sfixed64 buffer idx end) -3))
+            (boolean (read-loop t
+                                (multiple-value-bind (val nidx)
+                                    (decode-uint32 buffer idx end)
+                                  (values (if (i= val 0) nil t) nidx))))
+            (float (read-loop t (decode-single buffer idx end) -2))
+            (double-float (read-loop double-float (decode-double buffer idx end) -3))))))))
+
+(defun deserialize-packed-enum-into-vector (value-descriptors buffer index dest
+                                            &optional (limit (length buffer)))
+  "Deserialize packed enum values given in VALUE-DESCRIPTORS from BUFFER at INDEX,
+   appending to DEST. Returns the new index into BUFFER.
+   Signals a decode-error if the packed field runs past LIMIT."
+  (declare (type list value-descriptors)
+           (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type array-index index limit)
+           (type (vector t) dest))
+  (locally (declare #.$optimize-serialization)
+    (multiple-value-bind (len idx)
+        (decode-uint32 buffer index limit)
+      (declare (type (unsigned-byte 32) len)
+               (type array-index idx))
+      (check-limit idx len limit)
+      (let ((end (i+ idx len)))
+        (declare (type array-index end))
+        (when (and (plusp len) (logbitp 7 (aref buffer (i- end 1))))
+          (decode-error "Truncated varint in packed enum field"))
+        (loop
+          (when (>= idx end)
+            (return-from deserialize-packed-enum-into-vector idx))
+          (multiple-value-bind (val nidx)
+              (decode-int32 buffer idx end)
+            (vector-push-extend (find-enum-name val value-descriptors) dest)
+            (setq idx nidx)))))))
+
 (defun packed-size (values type &optional vectorp)
   "Returns the size in bytes that the packed object will take when serialized.
    Watch out, this function turns off most type checking."
@@ -815,7 +958,7 @@
            (lambda (val)
              (iincf sum (ecase type
                           ((uint32) (length32 val))
-                          ;; int32 encodes like int64: negative values take ten octets.
+                          ;; Negative int32 values take ten bytes, as int64.
                           ((int32 int64 uint64) (length64 val))
                           ((sint32) (length32 (zig-zag-encode32 val)))
                           ((sint64) (length64 (zig-zag-encode64 val)))
@@ -1014,7 +1157,7 @@
       (loop repeat 8 doing
         (let ((byte (ldb (byte 8 0) bits)))
           (declare (type (unsigned-byte 8) byte))
-          (setq bits (ash bits -8))
+          (setf bits (ash bits -8))
           (fast-octet-out buffer byte)))
       8)))
 
@@ -1037,7 +1180,7 @@
                (sb-impl::get-external-format-or-lose :utf-8)))
              string start end 0 nil))
   #-sbcl
-  (babel:string-to-octets string))
+  (string-to-utf8-octets string))
 
 ;; The number of bytes to reserve to write a 'uint32' for the length of
 ;; a sub-message. In theory a uint32 should reserve 5 bytes,
@@ -1095,52 +1238,6 @@
     (fast-octets-out buffer octets)
     len))
 
-
-(defun decode-single (buffer index &optional (limit (length buffer)))
-  "Decodes the next single float in the buffer at the given index.
-   Returns both the decoded value and the new index into the buffer.
-   Signals a decode-error if the value runs past LIMIT.
-   Watch out, this function turns off all type checking and array bounds checking."
-  (declare #.$optimize-serialization)
-  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
-           (array-index index limit))
-  (check-limit index 4 limit)
-  #+sbcl
-  (values (sb-sys:sap-ref-single (sb-sys:vector-sap buffer) index)
-          (i+ index 4))
-  ;; Eight bits at a time, least significant bits first
-  #-sbcl
-  (let ((bits 0))
-    (loop repeat 4
-          for places fixnum upfrom 0 by 8
-          for byte fixnum = (prog1 (aref buffer index) (iincf index))
-          do (setq bits (logior bits (ash byte places))))
-    (when (i= (ldb (byte 1 31) bits) 1)             ;sign bit set, so negative value
-      (decf bits #.(ash 1 32)))
-    (values (float-features:bits-single-float bits) index)))
-
-(defun decode-double (buffer index &optional (limit (length buffer)))
-  "Decodes the next double float in the buffer at the given index.
-   Returns both the decoded value and the new index into the buffer.
-   Signals a decode-error if the value runs past LIMIT.
-   Watch out, this function turns off all type checking and array bounds checking."
-  (declare #.$optimize-serialization)
-  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
-           (array-index index limit))
-  (check-limit index 8 limit)
-  #+sbcl
-  (values (sb-sys:sap-ref-double (sb-sys:vector-sap buffer) index)
-          (i+ index 8))
-  #-sbcl
-  ;; Eight bits at a time, least significant bits first
-  (let ((val  0))
-    (declare (type (unsigned-byte 64) val))
-    (loop repeat 8
-          for places fixnum upfrom 0 by 8
-          for byte fixnum = (prog1 (aref buffer index) (iincf index))
-          do (setq val (logior val (ash byte places))))
-    (values (float-features:bits-double-float val) index)))
-
 (defun decode-string (buffer index &optional (limit (length buffer)))
   "Decodes the next UTF-8 encoded string in the buffer at the given index.
    Returns both the decoded string and the new index into the buffer.
@@ -1163,10 +1260,10 @@
                   (if (< byte 128)
                       (setf (aref str dst-idx) (code-char byte))
                       (return
-                        (sb-impl::utf8->string-aref buffer idx (i+ idx len)
-                                                    #-old-sbcl-ef-logic nil))))))
+                       (sb-impl::utf8->string-aref buffer idx (i+ idx len)
+                                                   #-old-sbcl-ef-logic nil))))))
             #-sbcl
-            (babel:octets-to-string buffer :start idx :end (i+ idx len) :encoding :utf-8)
+            (utf8-octets-to-string buffer :start idx :end (i+ idx len))
             (i+ idx len))))
 
 (defun decode-octets (buffer index &optional (limit (length buffer)))
@@ -1243,41 +1340,99 @@
 ;;; Skipping elements
 ;;; This is called at the lowest level, so arg types are assumed to be correct
 
+(declaim (ftype (function ((simple-array (unsigned-byte 8) (*)) array-index array-index)
+                          (values (unsigned-byte 32) array-index))
+                decode-uint32-bounded)
+         (inline decode-uint32-bounded))
+(defun decode-uint32-bounded (buffer index bound)
+  "Decode a uint32 varint from BUFFER at INDEX without reading at or past BOUND.
+   Signals DECODE-ERROR on truncation or varints exceeding 10 bytes."
+  (declare #.$optimize-serialization)
+  (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
+           (type array-index index bound))
+  (let ((idx index)
+        (val 0)
+        (shift 0))
+    (declare (type array-index idx)
+             (type (unsigned-byte 32) val)
+             (type (integer 0 70) shift))
+    (loop repeat 10
+          do (when (i>= idx bound)
+               (decode-error
+                "Truncated varint while skipping field: reached limit ~D"
+                bound))
+             (let ((byte (aref buffer idx)))
+               (declare (type (unsigned-byte 8) byte))
+               (iincf idx)
+               (when (i< shift 32)
+                 (setf val (ldb (byte 32 0)
+                                (logior val (ash (ilogand byte #x7f) shift)))))
+               (when (i< byte 128)
+                 (return (values val idx)))
+               (iincf shift 7))
+          finally
+            (decode-error
+             "Malformed varint exceeds 10 bytes while skipping field"))))
+
 (defun skip-element (buffer index tag &optional (limit (length buffer)))
-  "Skip an element in the buffer at the index of the given wire type.
+  "Skip an element in BUFFER at INDEX whose wire type is given by TAG,
+   bounded by LIMIT (clamped to the buffer length).
    Returns the new index in the buffer.
-   Signals a decode-error if the element runs past LIMIT.
    Watch out, this function turns off all type checking and all array bounds checking."
   (declare #.$optimize-serialization)
   (declare (type (simple-array (unsigned-byte 8) (*)) buffer)
            (type array-index index limit)
            (type (unsigned-byte 32) tag))
-  (case (ilogand tag #x7)
-    ((#.$wire-type-varint)
-     (nth-value 1 (decode-varint buffer index limit)))
-    ((#.$wire-type-string)
-     (multiple-value-bind (len idx)
-         (decode-uint32 buffer index limit)
-       (declare (type (unsigned-byte 32) len)
-                (type fixnum idx))
-       (check-limit idx len limit)
-       (i+ idx len)))
-    ((#.$wire-type-32bit)
-     (check-limit index 4 limit)
-     (i+ index 4))
-    ((#.$wire-type-64bit)
-     (check-limit index 8 limit)
-     (i+ index 8))
-    ((#.$wire-type-start-group)
-     (loop (multiple-value-bind (new-tag idx)
-               (decode-uint32 buffer index limit)
-             (cond ((not (i= (ilogand new-tag #x7) $wire-type-end-group))
-                    ;; If it's not the end of a group, skip the next element
-                    (setq index (skip-element buffer idx new-tag limit)))
-                   ;; If it's the end of the expected group, we're done
-                   ((i= (i- tag $wire-type-start-group) (i- new-tag $wire-type-end-group))
-                    (return idx))
-                   (t
-                    (assert (i= (i- tag $wire-type-start-group) (i- new-tag $wire-type-end-group)) ()
-                            "Couldn't find a matching end group tag"))))))
-    (t index)))
+  (let* ((buf-len (length buffer))
+         (bound (if (i< limit buf-len) limit buf-len)))
+    (declare (type array-index buf-len bound))
+    (case (ilogand tag #x7)
+      ((#.$wire-type-varint)
+       (let ((idx index))
+         (declare (type array-index idx))
+         (loop repeat 10
+               do (when (i>= idx bound)
+                    (decode-error
+                     "Truncated varint while skipping field: reached limit ~D"
+                     bound))
+                  (let ((byte (aref buffer idx)))
+                    (declare (type (unsigned-byte 8) byte))
+                    (iincf idx)
+                    (when (i< byte 128)
+                      (return idx)))
+               finally
+                 (decode-error
+                  "Malformed varint exceeds 10 bytes while skipping field"))))
+      ((#.$wire-type-string)
+       (multiple-value-bind (len idx)
+           (decode-uint32-bounded buffer index bound)
+         (declare (type (unsigned-byte 32) len)
+                  (type array-index idx))
+         (when (> len (i- bound idx))
+           (decode-error "Skipped field length ~D exceeds remaining buffer length ~D"
+                           len (i- bound idx)))
+         (i+ idx len)))
+      ((#.$wire-type-32bit)
+       (when (i< (i- bound index) 4)
+         (decode-error "Truncated 32-bit field while skipping: reached limit ~D" bound))
+       (i+ index 4))
+      ((#.$wire-type-64bit)
+       (when (i< (i- bound index) 8)
+         (decode-error "Truncated 64-bit field while skipping: reached limit ~D" bound))
+       (i+ index 8))
+      ((#.$wire-type-start-group)
+       (with-recursion-depth-limit
+         (loop (multiple-value-bind (new-tag idx)
+                   (decode-uint32-bounded buffer index bound)
+                 (cond ((not (i= (ilogand new-tag #x7) $wire-type-end-group))
+                        ;; If it's not the end of a group, skip the next element
+                        (setq index (skip-element buffer idx new-tag bound)))
+                       ;; If it's the end of the expected group, we're done
+                       ((i= (i- tag $wire-type-start-group) (i- new-tag $wire-type-end-group))
+                        (return idx))
+                       (t
+                        (assert (i= (i- tag $wire-type-start-group)
+                                    (i- new-tag $wire-type-end-group))
+                                ()
+                                "Couldn't find a matching end group tag")))))))
+      (t index))))

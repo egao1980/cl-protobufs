@@ -9,16 +9,13 @@
 #include "names.h"
 
 #include <ctype.h>
+
 #include <string>
 #include <string_view>
 
+#include <absl/strings/ascii.h>
+#include <absl/strings/str_replace.h>
 #include <google/protobuf/descriptor.pb.h>
-#include <google/protobuf/extension_set.h>
-#include "absl/strings/ascii.h"
-#include "absl/strings/str_join.h"
-#include "absl/strings/str_replace.h"
-#include "absl/strings/str_split.h"
-#include "proto2-descriptor-extensions.pb.h"
 
 // Copied from ABSL.
 #if defined(__clang__) && defined(__has_warning)
@@ -164,18 +161,12 @@ const std::string QualifiedEnumLispName(const EnumDescriptor* descriptor,
 }
 
 const std::string MessageLispName(const Descriptor* descriptor) {
-  if (descriptor->options().HasExtension(lisp_name)) {
-    // Set it in lower case as the symbol name reads better.
-    return NonDestructiveStrToLower(
-        descriptor->options().GetExtension(lisp_name));
+  const std::string lisp_name = ToLispName(descriptor->name());
+  const Descriptor* parent = descriptor->containing_type();
+  if (parent) {
+    return MessageLispName(parent) + "." + lisp_name;
   } else {
-    const std::string lisp_name = ToLispName(descriptor->name());
-    const Descriptor* parent = descriptor->containing_type();
-    if (parent) {
-      return MessageLispName(parent) + "." + lisp_name;
-    } else {
-      return lisp_name;
-    }
+    return lisp_name;
   }
 }
 
@@ -222,11 +213,6 @@ const std::string ToCamelCase(std::string_view name) {
 
 bool CamelIsSpitting(std::string_view name) {
   return ToCamelCase(ToLispName(name)) != name;
-}
-
-const std::string ToLispAliasSymbolName(std::string_view symbol_name) {
-  auto splitter = absl::StrSplit(symbol_name, ":", absl::SkipWhitespace());
-  return NonDestructiveStrToLower(absl::StrJoin(splitter, "::"));
 }
 
 }  // namespace cl_protobufs

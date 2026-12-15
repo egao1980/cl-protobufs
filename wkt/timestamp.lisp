@@ -39,6 +39,9 @@
 (pi:add-file-descriptor #P"timestamp.proto" 'timestamp)
 )
 
-(cl:export '(nanos
+(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+  (cl:export '(timestamp)))
+
+(pi:export-file-symbols '(nanos
 seconds
 timestamp))

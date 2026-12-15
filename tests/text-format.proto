@@ -48,13 +48,31 @@ message TextFormatTest {
     int32 oneof_int_field = 21;
     string oneof_string_field = 22;
   }
-  map<int32,string> map_field = 23;
+  map<int32, string> map_field = 23;
   optional bytes bytes_field = 24;
   optional bool bool_field = 25;
   optional int64 int64_field = 26;
   optional sint64 sint64_field = 27;
   repeated int32 int_vals = 28;
-  repeated string symbol_field = 29 [(lisp_type) = "CL:SYMBOL"];
-  optional string symbol_field2 = 30 [(lisp_type) = "CL:SYMBOL"];
+  reserved 29, 30;
   repeated NestedMessage1 repeated_message = 31;
 }
+
+message ExtendTest {
+  optional int32 int_field = 1;
+  extensions 100 to 199;
+}
+
+extend ExtendTest {
+  optional string ext_field = 100;
+  repeated int32 ext_vector = 101 [packed = true, (lisp_container) = VECTOR];
+}
+
+message JsonVectorMapTest {
+  repeated int32 vector_ints = 1 [packed = true, (lisp_container) = VECTOR];
+  map<bool, string> bool_map = 2;
+  map<uint32, string> uint_map = 3;
+  map<string, TextFormatTest.NestedMessage1> msg_map = 4;
+  map<string, bool> str_bool_map = 5;
+}
+

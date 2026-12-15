@@ -12,8 +12,8 @@
 #include <string>
 #include <string_view>
 
-#include <google/protobuf/descriptor.pb.h>
 #include <google/protobuf/descriptor.h>
+#include <google/protobuf/descriptor.pb.h>
 
 namespace google {
 namespace protobuf {
@@ -32,7 +32,6 @@ const std::string EnumLispName(const EnumDescriptor* descriptor);
 const std::string ToLispEnumValue(std::string_view name);
 
 // Provides a name for the Message described by the descriptor.
-// Uses lisp_name extension.
 const std::string MessageLispName(const Descriptor* descriptor);
 
 // Fully qualified versions of above.
@@ -51,8 +50,6 @@ const std::string ToCamelCase(std::string_view name);
 
 // True if the conversion to Lisp name and back differs from original.
 bool CamelIsSpitting(std::string_view name);
-
-const std::string ToLispAliasSymbolName(std::string_view symbol_name);
 
 }  // namespace cl_protobufs
 }  // namespace protobuf

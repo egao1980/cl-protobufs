@@ -72,13 +72,18 @@
 (pi:add-file-descriptor #P"struct.proto" 'struct)
 )
 
-(cl:export '(bool-value
+(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+  (cl:export '(struct)))
+
+(pi:export-file-symbols '(bool-value
 fields
 key
 list-value
 null-value
 null-value-int-to-keyword
+null-value-json-to-keyword
 null-value-keyword-to-int
+null-value-keyword-to-json
 number-value
 string-value
 struct

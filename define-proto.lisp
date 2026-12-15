@@ -100,8 +100,8 @@ declaration of the field object in a proto.
 
 Example:   (author  :index 1  :type cl:string :label (:optional) :typename "string")
 
-First we create the PROTOBUF-MESSAGE meta-object that is defined in the
-define-message lambda list and store it in *current-message-descriptor*.  If we
+First we create the MESSAGE-DESCRIPTOR meta-object that is defined in the
+define-message lambda list and record it via record-protobuf-object.  If we
 see a define-message we recursively call the define macro to create a submessage
 named:
 
@@ -136,7 +136,7 @@ Note: Actually using services require a gRPC plugin.
 
 DEFINE-ONEOF:
 
-The define-oneof macro takes a body of field defintions and creates a ONEOF-DESCRIPTOR
+The define-oneof form takes a body of field definitions and creates a ONEOF-DESCRIPTOR
 meta-object which holds field descriptors for the fields in its body. This
 ONEOF-DESCRIPTOR gets appended to the message's PROTO-ONEOFS slot. Then,
 MAKE-STRUCTURE-CLASS-FORMS will use the PROTO-ONEOFS slot to create forms for accessing
@@ -146,9 +146,6 @@ the oneof and its nested fields.
 
 (defvar *current-file-descriptor* nil
   "The file-descriptor for the file currently being loaded.")
-
-(defvar *current-message-descriptor* nil
-  "The message-descriptor for the message or group currently being loaded.")
 
 
 ;;; TODO(jgodbout): remove this, we already have field-descriptor
@@ -167,6 +164,27 @@ the oneof and its nested fields.
   (initarg nil)
   (initform nil))
 
+(defun make-bit-field-slot (name count &optional (initial-contents 0))
+  "Create a field-data slot named NAME for bit storage of size COUNT,
+initialized with INITIAL-CONTENTS."
+  (if (<= count +max-fixnum-bits+)
+      (make-field-data
+       :internal-slot-name name
+       :external-slot-name name
+       :type `(unsigned-byte ,count)
+       :initarg (kintern (symbol-name name))
+       :initform initial-contents)
+      (make-field-data
+       :internal-slot-name name
+       :external-slot-name name
+       :type `(simple-bit-vector ,count)
+       :initarg (kintern (symbol-name name))
+       :container :vector
+       :initform (if (eql initial-contents 0)
+                     `(make-array ,count :element-type 'bit :initial-element 0)
+                     `(make-array ,count :element-type 'bit
+                                         :initial-contents ,initial-contents)))))
+
 (defun validate-imports (file-descriptor imports)
   "Validates that all of the IMPORTS (a list of file names) have
    already been loaded. FILE-DESCRIPTOR is the descriptor of the
@@ -175,6 +193,39 @@ the oneof and its nested fields.
     (let* ((imported (find-file-descriptor (if (stringp import) (pathname import) import))))
       (unless imported
         (protobuf-error "Could not find file ~S imported by ~S" import file-descriptor)))))
+
+(defun %export-file-symbols (symbols)
+  "Exports SYMBOLS from *PACKAGE* and records them on *CURRENT-FILE-DESCRIPTOR*."
+  (export symbols)
+  (when *current-file-descriptor*
+    (dolist (symbol (if (listp symbols) symbols (list symbols)))
+      (pushnew symbol (proto-exported-symbols *current-file-descriptor*)
+               :test #'eq))))
+
+(defmacro export-file-symbols (symbols)
+  "Exports SYMBOLS from *PACKAGE* and records them on *CURRENT-FILE-DESCRIPTOR*
+   at both compile time and load time. Intended for use by protoc-gen-cl-pb."
+  `(eval-when (:compile-toplevel :load-toplevel :execute)
+     (%export-file-symbols ,symbols)))
+
+(defun reexport-file-symbols (pathname to-package)
+  "Makes the symbols exported by the file-descriptor for PATHNAME external in
+   TO-PACKAGE, so that the definitions of a publicly imported (`import public`)
+   file can be referred to through either package without re-exporting unrelated
+   files that share the same Lisp package. Names that are already taken by a
+   different symbol in TO-PACKAGE are left alone. Intended for use by
+   protoc-gen-cl-pb."
+  (let ((from-desc (find-file-descriptor pathname))
+        (to (find-package to-package)))
+    (when (and from-desc to)
+      (dolist (symbol (reverse (proto-exported-symbols from-desc)))
+        (multiple-value-bind (existing status)
+            (find-symbol (symbol-name symbol) to)
+          (cond ((null status)
+                 (import symbol to)
+                 (export symbol to))
+                ((eq existing symbol)
+                 (export symbol to))))))))
 
 (defun define-schema (type &key name syntax edition package import
                            optimize options)
@@ -198,15 +249,14 @@ the oneof and its nested fields.
                                    val))
                     "optimize_for"))
          (imports  (if (listp import) import (list import)))
-         (descriptor (make-instance
-                      'file-descriptor
+         (descriptor (make-file-descriptor
                       :class    type
                       :name     name
                       ;; CCL requires syntax to be OR'd  with :proto2, :proto3, or :editions
                       ;; in case syntax is NIL.
                       :syntax   (or syntax :proto2 :proto3 :editions)
                       :edition  edition
-                      :package  package
+                      :package-name package
                       :imports  imports
                       :options  (if optimize
                                     (append options
@@ -233,24 +283,31 @@ enum-type name."
   (let ((conversion (get enum-type 'enum-int-to-keyword)))
     (funcall conversion keyword)))
 
-(defconstant +threshold-enum-mapping+ 10
-  "Threshold for using optimized enum mapping.")
+(defun enum-keyword-to-json (enum-type keyword)
+  "Converts an enum KEYWORD to its corresponding JSON string value (including quotes).
+ENUM-TYPE is the enum-type name."
+  (let ((conversion (get enum-type 'enum-keyword-to-json)))
+    (and conversion (values (funcall conversion keyword)))))
 
-(defun make-enum-associations-table
-    (associations &key (inverse nil) (test #'eql) (keep-first-only nil))
-  "Constructs a hash table from the association list ASSOCIATIONS of (name . value).
-   TEST is the hash table test function.
-   If INVERSE is true, maps value to name.
-   If KEEP-FIRST-ONLY is true, only the first association for a given key is kept."
-  (let ((table (make-hash-table :test test)))
-    (dolist (assoc associations)
-      (let ((key (if inverse (cdr assoc) (car assoc)))
-            (val (if inverse (car assoc) (cdr assoc))))
-        (if keep-first-only
-            (unless (gethash key table)
-              (setf (gethash key table) val))
-            (setf (gethash key table) val))))
-    table))
+(defun enum-json-to-keyword (enum-type name)
+  "Converts a JSON string NAME to its corresponding enum KEYWORD value.
+ENUM-TYPE is the enum-type name."
+  (let ((conversion (get enum-type 'enum-json-to-keyword)))
+    (if conversion
+        (values (funcall conversion name))
+        (let ((desc (find-enum-descriptor enum-type)))
+          (and desc
+               (let ((enum (or (find name (enum-descriptor-values desc)
+                                     :key #'enum-value-descriptor-json-name
+                                     :test #'(lambda (a b) (and (stringp b) (string= a b))))
+                               (find (keywordify name) (enum-descriptor-values desc)
+                                     :key #'enum-value-descriptor-name)
+                               (let ((val (parse-integer name :junk-allowed t)))
+                                 (and val
+                                      (= (length (format nil "~D" val)) (length name))
+                                      (find val (enum-descriptor-values desc)
+                                            :key #'enum-value-descriptor-value))))))
+                 (and enum (enum-value-descriptor-name enum))))))))
 
 (defun make-enum-conversion-forms (type open-type value-descriptors)
   "Generates forms for enum <-> integer conversion functions. TYPE is the enum
@@ -258,89 +315,88 @@ type name. OPEN-TYPE is a type including the possibility of unknown enum keyword
 as well as type. VALUE-DESCRIPTORS is a list of enum-value-descriptor objects."
   (let* ((key2int (fintern "~A-KEYWORD-TO-INT" type))
          (int2key (fintern "~A-INT-TO-KEYWORD" type))
-         (values (sort (copy-seq value-descriptors) #'<
-                        :key #'enum-value-descriptor-value))
+         (key2json (fintern "~A-KEYWORD-TO-JSON" type))
+         (json2key (fintern "~A-JSON-TO-KEYWORD" type))
+         (json-to-enum (make-hash-table :test #'equal))
+         (json-to-enum-entries nil)
+         (values (stable-sort (copy-seq value-descriptors) #'<
+                              :key #'enum-value-descriptor-value))
          (min-value (enum-value-descriptor-value (first values)))
          (max-value (enum-value-descriptor-value (car (last values))))
          (range (- max-value min-value))
          (sequence-length (length values)))
+    (loop for desc in values do
+          (let* ((enum (enum-value-descriptor-name desc))
+                 (value (enum-value-descriptor-value desc))
+                 (proto-name (enum-name->proto enum))
+                 (custom-json (enum-value-descriptor-json-name desc)))
+            (setf (gethash proto-name json-to-enum) enum)
+            (when custom-json
+              (setf (gethash custom-json json-to-enum) enum))
+            (unless (gethash (format nil "~D" value) json-to-enum)
+              (setf (gethash (format nil "~D" value) json-to-enum) enum))))
+    (maphash (lambda (k v) (push (cons k v) json-to-enum-entries))
+             json-to-enum)
     `(progn
-       ,(cond
-           ;; Use array for dense sequences
-           ((<= range (* sequence-length 2))
-            (let ((array (make-array (+ 1 range)))
-                  (associations (loop for desc in values
-                                      collect (cons (enum-value-descriptor-name desc)
-                                                    (enum-value-descriptor-value desc)))))
-              (loop for desc in values do
-                    (let ((enum (enum-value-descriptor-name desc))
-                          (value (enum-value-descriptor-value desc)))
-                      (setf (aref array (- value min-value)) enum)))
-              `(progn
-                 (defun ,key2int (enum)
-                   (declare (type ,open-type enum))
-                   (or (gethash enum (load-time-value
-                                       (make-enum-associations-table ',associations)))
-                       (parse-integer
-                        (subseq (symbol-name enum) +%undefined--length+)
-                        :junk-allowed t)))
-                 (defun ,int2key (numeral)
-                   (declare (type int32 numeral))
-                   (when (<= ,min-value numeral ,max-value)
-                   (values (aref ,array (- numeral ,min-value))))))))
-           ;; Use case for small but sparse sequences
-           ((< sequence-length +threshold-enum-mapping+)
-            `(progn
-               (defun ,key2int (enum)
-                 (declare (type ,open-type enum))
-                 (let ((int (case enum
-                              ,@(loop for desc in values
-                                      collect `(,(enum-value-descriptor-name desc)
-                                                ,(enum-value-descriptor-value desc)))
-                              (t (parse-integer (subseq (symbol-name enum)
-                                                        +%undefined--length+)
-                                                :junk-allowed t)))))
-                   int))
-               (defun ,int2key (numeral)
+       (defun ,key2int (enum)
+         (declare (type ,open-type enum))
+         (case enum
+           ,@(loop for desc in values
+                   collect `(,(enum-value-descriptor-name desc)
+                             ,(enum-value-descriptor-value desc)))
+           (t (if (integerp enum)
+                  enum
+                  (parse-integer (subseq (symbol-name enum)
+                                         +%undefined--length+)
+                                 :junk-allowed t)))))
+       ,(if (<= range (* sequence-length 2))
+            (let ((array (make-array (1+ range) :initial-element nil)))
+              (loop for desc in values
+                    for enum = (enum-value-descriptor-name desc)
+                    for value = (enum-value-descriptor-value desc)
+                    unless (aref array (- value min-value))
+                      do (setf (aref array (- value min-value)) enum))
+              `(defun ,int2key (numeral)
                  (declare (type int32 numeral))
                  (the (or null ,type)
-                      (let ((key (case numeral
-                                   ,@(loop with mapped = (make-hash-table)
-                                           for desc in values
-                                           for int = (enum-value-descriptor-value desc)
-                                           for already-set-p = (gethash int mapped)
-                                           do (setf (gethash int mapped) t)
-                                           unless already-set-p
-                                             collect
-                                             `(,int ,(enum-value-descriptor-name desc))))))
-                        key)))))
-           ;; Use hash table as fallback
-           (t
-            (let ((associations (loop for desc in values
-                                      collect (cons (enum-value-descriptor-name desc)
-                                                    (enum-value-descriptor-value desc)))))
-              `(progn
-                 (defun ,key2int (enum)
-                   (declare (type ,open-type enum))
-                   (or (gethash enum
-                                (load-time-value
-                                  (make-enum-associations-table
-                                    ',associations
-                                    :keep-first-only t)))
-                       (parse-integer
-                        (subseq (symbol-name enum) +%undefined--length+)
-                        :junk-allowed t)))
-                 (defun ,int2key (numeral)
-                   (declare (type int32 numeral))
-                   (the (or null ,type)
-                        (values (gethash numeral
-                                         (load-time-value
-                                           (make-enum-associations-table
-                                             ',associations
-                                             :inverse t
-                                             :keep-first-only t))))))))))
+                      (when (<= ,min-value numeral ,max-value)
+                        (values (aref ,array (- numeral ,min-value)))))))
+            `(defun ,int2key (numeral)
+               (declare (type int32 numeral))
+               (the (or null ,type)
+                    (case numeral
+                      ,@(loop with mapped = (make-hash-table)
+                              for desc in values
+                              for int = (enum-value-descriptor-value desc)
+                              for already-set-p = (gethash int mapped)
+                              do (setf (gethash int mapped) t)
+                              unless already-set-p
+                                collect
+                                `(,int ,(enum-value-descriptor-name desc)))))))
+       (defun ,key2json (enum)
+         (declare (type ,open-type enum))
+         (case enum
+           ,@(loop for desc in values
+                   for enum = (enum-value-descriptor-name desc)
+                   for json-name = (or (enum-value-descriptor-json-name desc)
+                                       (enum-name->proto enum))
+                   collect `(,enum ,(with-output-to-string (s)
+                                      (write-json-escaped-string json-name s))))))
+       (defun ,json2key (name)
+         (declare (type string name))
+         (values
+          (gethash name
+                   (load-time-value
+                    (let ((ht (make-hash-table :test #'equal
+                                               :size ,(length json-to-enum-entries))))
+                      (dolist (entry ',json-to-enum-entries)
+                        (setf (gethash (car entry) ht) (cdr entry)))
+                      ht)
+                    t))))
        (setf (get ',type 'enum-int-to-keyword) ',int2key)
-       (setf (get ',type 'enum-keyword-to-int) ',key2int))))
+       (setf (get ',type 'enum-keyword-to-int) ',key2int)
+       (setf (get ',type 'enum-keyword-to-json) ',key2json)
+       (setf (get ',type 'enum-json-to-keyword) ',json2key))))
 
 (defun enum-default-value (enum-type)
   "Get the default enum value for ENUM-TYPE, nil if none is found."
@@ -365,7 +421,7 @@ message, and of +<value_name>+ when the enum is defined at top-level."
                 collect `(defconstant ,c ,(enum-value-descriptor-value v)))))
     `(progn
        ,@constants
-       (export ',(mapcar #'second constants)))))
+       (export-file-symbols ',(mapcar #'second constants)))))
 
 (defconstant +%undefined--length+ 11
   "The length of %undefined- which is used frequently below")
@@ -404,134 +460,134 @@ but we want an internal version for the case where we deserialized an unknown
                       (value-descriptors collect-value-descriptor))
       ;; The middle value is :index, useful for readability of generated code...
       ;; (Except that the value is not actually an index, nor is the slot called index anymore.)
-      (loop for (name nil value) in values do
-        (let* ((val-desc (make-enum-value-descriptor :value value :name name)))
-          (collect-name name)
-          (collect-value-descriptor val-desc)))
+      (loop for val in values do
+        (destructuring-bind (name index-kw value &key json-name) val
+          (declare (ignore index-kw))
+          (let* ((val-desc (make-enum-value-descriptor
+                            :value value :name name :json-name json-name)))
+            (collect-name name)
+            (collect-value-descriptor val-desc))))
       (let ((enum (make-enum-descriptor :class type
                                         :name name
                                         :values value-descriptors)))
         (collect-form `(deftype ,open-type ()
                          '(or (member ,@names)
+                           sfixed32
                            (satisfies keyword-contains-%undefined-int-p))))
         (collect-form `(deftype ,type () '(member ,@names)))
         (collect-form (make-enum-conversion-forms type open-type value-descriptors))
         (collect-form (make-enum-constant-forms type value-descriptors))
         ;; The default value is the keyword associated with the first element.
         (collect-form `(record-protobuf-object ',type ,enum :enum))
-        (collect-form `(export '(,open-type)))
+        (collect-form `(export-file-symbols '(,open-type)))
         ;; Register it by the full symbol name.
         (record-protobuf-object type enum :enum))
       `(progn ,@forms))))
 
-(defmacro define-map (field-name &key key-type value-type json-name index
-                                 value-kind val-default field-presence)
-  "Define a Lisp type given the data for a protobuf map type.
+(defun process-map (field parent-desc)
+  "Process a define-map form FIELD within PARENT-DESC (a message-descriptor).
+   Returns three values: the form to record the map-descriptor, the
+   field-descriptor, and the field-data struct.
 
  Parameters:
-  FIELD-NAME: Lisp name of the field containing this map.
-  KEY-TYPE: Lisp type of the map's keys.
-  VALUE-TYPE: Lisp type of the map's values.
-  JSON-NAME: String to use for the map field when reading/writing JSON.
-    Either the value of the json_name field option or derived from the
-    field name.
-  VALUE-KIND: Category of the value type: :scalar, :message, :enum, etc.
-  INDEX: Message field number of this map type.
-  VAL-DEFAULT: Default value for the map entries, or nil to use $empty-default.
-  FIELD-PRESENCE: Should the map has a has-function."
-  (assert json-name)
-  (assert value-kind)
-  (check-type index integer)
-  (let* ((internal-slot-name (fintern "%~A" field-name))
-         (qual-name (make-qualified-name *current-message-descriptor*
-                                         (slot-name->proto field-name)))
-         (class (fintern (uncamel-case qual-name)))
-         (mdata (make-field-data
-                 :internal-slot-name internal-slot-name
-                 :external-slot-name field-name
-                 :type 'hash-table
-                 :initform (if (eql key-type 'cl:string)
-                               '(make-hash-table :test #'equal)
-                               '(make-hash-table :test #'eq))
-                 :accessor field-name))
-         (mfield (make-instance 'field-descriptor
-                                :name (slot-name->proto field-name)
-                                :class class
-                                :qualified-name qual-name
-                                :label :optional
-                                :index index
-                                :internal-field-name internal-slot-name
-                                :external-field-name field-name
-                                :json-name json-name
-                                :type 'cl:hash-table
-                                :default (or val-default
-                                             $empty-default)
-                                :kind :map
-                                :field-offset nil
-                                :field-presence field-presence))
-         (map-desc (make-map-descriptor :key-type key-type
-                                        :value-type value-type
-                                        :value-kind value-kind)))
-    (record-protobuf-object class map-desc :map)
-    `((record-protobuf-object ',class ,map-desc :map)
-      ,mfield
-      ,mdata)))
+  FIELD: A form of the shape (pi:define-map field-name &key key-type value-type
+    json-name index value-kind val-default field-presence).
+  PARENT-DESC: The containing message-descriptor."
+  (destructuring-bind (field-name &key key-type value-type json-name index
+                                  value-kind val-default field-presence)
+      (cdr field)
+    (assert json-name)
+    (assert value-kind)
+    (check-type index integer)
+    (let* ((internal-slot-name (fintern "%~A" field-name))
+           (qual-name (make-qualified-name parent-desc
+                                           (slot-name->proto field-name)))
+           (class (fintern (uncamel-case qual-name)))
+           (mdata (make-field-data
+                   :internal-slot-name internal-slot-name
+                   :external-slot-name field-name
+                   :type 'hash-table
+                   :initform (if (eql key-type 'cl:string)
+                                 '(make-hash-table :test #'equal)
+                                 '(make-hash-table :test #'eql))
+                   :accessor field-name))
+           (mfield (make-field-descriptor
+                    :name (slot-name->proto field-name)
+                    :class class
+                    :qualified-name qual-name
+                    :label :optional
+                    :index index
+                    :internal-field-name internal-slot-name
+                    :external-field-name field-name
+                    :json-name json-name
+                    :type 'cl:hash-table
+                    :default (or val-default
+                                 $empty-default)
+                    :kind :map
+                    :field-offset nil
+                    :field-presence field-presence))
+           (map-desc (make-map-descriptor :key-type key-type
+                                          :value-type value-type
+                                          :value-kind value-kind)))
+      (record-protobuf-object class map-desc :map)
+      (values `(record-protobuf-object ',class ,map-desc :map)
+              mfield
+              mdata))))
 
-(defmacro define-oneof (name (&key synthetic-p) &body fields)
-  "Creates a oneof descriptor and the defining forms for its fields.
+(defun process-oneof (oneof-form parent-desc)
+  "Creates a oneof descriptor for ONEOF-FORM within PARENT-DESC (a message-descriptor).
 
 Parameters:
-  NAME: The name of the oneof.
-  SYNTHETIC-P: If true, this oneof is automatically generated by protoc, in
-    which case the special oneof accessors should not be created.
-  FIELDS: Field as output by protoc."
-  (let* ((internal-name (fintern "%~A" name))
-         (field-descriptors (make-array (length fields))))
-    (loop for field in fields
-          for oneof-offset from 0
-          do
-       ;; TODO(cgay): this doesn't currently handle groups. If we want to
-       ;; support this we need to handle define-message and fields with :kind
-       ;; :group here.
-       (destructuring-bind (slot &key type name (default nil default-p)
-                                 lazy json-name index kind &allow-other-keys)
-           field
-         (assert json-name)
-         (assert index)
-         (let ((default (if default-p default $empty-default)))
-           (setf (aref field-descriptors oneof-offset)
-                 (make-instance 'field-descriptor
-                                :name (or name (slot-name->proto slot))
-                                :type type
-                                :kind kind
-                                :class type
-                                :qualified-name (make-qualified-name
-                                                 *current-message-descriptor*
-                                                 (or name (slot-name->proto slot)))
-                                :label :optional
-                                :index index
-                                ;; Oneof fields don't have a bit in the %%is-set vector, as field
-                                ;; presence is tracked via the SET-FIELD slot of the oneof struct.
-                                :field-offset nil
-                                :internal-field-name internal-name
-                                :external-field-name slot
-                                :json-name json-name
-                                :oneof-offset oneof-offset
-                                :default default
-                                :lazy (and lazy t))))))
-    `(progn
-       ,(make-oneof-descriptor :internal-name internal-name
-                               :external-name name
-                               :synthetic-p (and synthetic-p t)
-                               :fields field-descriptors))))
+  ONEOF-FORM: A form of the shape (pi:define-oneof name (&key synthetic-p) &body fields).
+  PARENT-DESC: The containing message-descriptor."
+  (destructuring-bind (name (&key synthetic-p) &body fields)
+      (cdr oneof-form)
+    (let* ((internal-name (fintern "%~A" name))
+           (field-descriptors (make-array (length fields))))
+      (loop for field in fields
+            for oneof-offset from 0
+            do
+         ;; TODO(cgay): this doesn't currently handle groups. If we want to
+         ;; support this we need to handle define-message and fields with :kind
+         ;; :group here.
+         (destructuring-bind (slot &key type name (default nil default-p)
+                                   lazy json-name index kind &allow-other-keys)
+             field
+           (assert json-name)
+           (assert index)
+           (let ((default (if default-p default $empty-default)))
+             (setf (aref field-descriptors oneof-offset)
+                   (make-field-descriptor
+                    :name (or name (slot-name->proto slot))
+                    :type (if (eq kind :enum) (enum-open-type type) type)
+                    :kind kind
+                    :class type
+                    :qualified-name (make-qualified-name
+                                     parent-desc
+                                     (or name (slot-name->proto slot)))
+                    :label :optional
+                    :index index
+                    ;; Oneof fields don't have a bit in the %%is-set vector, as field
+                    ;; presence is tracked via the SET-FIELD slot of the oneof struct.
+                    :field-offset nil
+                    :internal-field-name internal-name
+                    :external-field-name slot
+                    :json-name json-name
+                    :oneof-offset oneof-offset
+                    :default default
+                    :lazy (and lazy t))))))
+      (make-oneof-descriptor :internal-name internal-name
+                             :external-name name
+                             :synthetic-p (and synthetic-p t)
+                             :fields field-descriptors))))
 
 (defun-inline proto-%%bytes (obj)
-  "Returns the %%bytes field of the proto object OBJ."
-  (the (or (simple-array (unsigned-byte 8) 1) null) (slot-value obj '%%bytes)))
+  "Returns the %%bytes field of the proto object OBJ, or NIL if OBJ is not a MESSAGE."
+  (and (message-p obj) (message-%%bytes obj)))
 
 (defun-inline (setf proto-%%bytes) (new-value obj)
-  "Sets the %bytes field of the proto object OBJ with NEW-VALUE."
-  (setf (slot-value obj '%%bytes) new-value))
+  "Sets the %%bytes field of the proto object OBJ with NEW-VALUE."
+  (setf (message-%%bytes obj) new-value))
 
 (defstruct field-accessors
   "Structure containing the get, set, and has functions
@@ -586,9 +642,8 @@ Parameters:
   PUBLIC-SLOT-NAME: Public slot name for the field (without the #\% prefix).
   SLOT-NAME: Slot name for the field (with the #\% prefix).
   FIELD: The class object field definition of the field."
-  (let ((public-accessor-name (proto-slot-function-name proto-type public-slot-name :get))
-        (is-set-accessor (fintern "~A-%%IS-SET" proto-type))
-        (hidden-accessor-name (fintern "~A-~A" proto-type slot-name))
+  (let* ((public-accessor-name (proto-slot-function-name proto-type public-slot-name :get))
+         (hidden-accessor-name (fintern "~A-~A" proto-type slot-name))
         (internal-has-function-name
          (proto-slot-function-name proto-type public-slot-name :internal-has))
         (external-has-function-name
@@ -598,9 +653,10 @@ Parameters:
                                         (proto-container field)
                                         (proto-type field)))
         (index (proto-field-offset field))
+        (is-set-accessor (when index (fintern "~A-%%IS-SET" proto-type)))
         (clear-function-name (proto-slot-function-name proto-type public-slot-name :clear))
         (bool-index (proto-bool-index field))
-        (bit-field-name (fintern "~A-%%BOOL-VALUES" proto-type))
+        (bit-field-name (when bool-index (fintern "~A-%%BOOL-VALUES" proto-type)))
         (field-type (cond ((eq (proto-container field) :vector)
                            `(cl-protobufs:vector-of ,(proto-type field)))
                           ((eq (proto-container field) :list)
@@ -620,9 +676,9 @@ Parameters:
       `((defun-inline (setf ,public-accessor-name) (val_ obj_)
           (declare (type ,field-type val_))
           ,(when index
-             `(setf (bit (,is-set-accessor obj_) ,index) 1))
+             `(set-bit (,is-set-accessor obj_) ,index 1))
           ,(if bool-index
-               `(setf (bit (,bit-field-name obj_) ,bool-index) (if val_ 1 0))
+               `(set-bit (,bit-field-name obj_) ,bool-index (if val_ 1 0))
                `(setf (,hidden-accessor-name obj_) val_)))
 
         ;; For proto3-style optional fields, the has-* function is repurposed. It now answers the
@@ -630,9 +686,9 @@ Parameters:
         ;; serializer can use the has-* function to check if an optional field should be serialized.
         (defun-inline ,internal-has-function-name (obj_)
           ,(if index
-               `(= (bit (,is-set-accessor obj_) ,index) 1)
+               `(bit-set-p (,is-set-accessor obj_) ,index)
                `(let ((val_ ,(if bool-index ; NOLINT
-                                 `(plusp (bit (,bit-field-name obj_) ,bool-index))
+                                 `(bit-set-p (,bit-field-name obj_) ,bool-index)
                                  `(,hidden-accessor-name obj_))))
                   ,(case (proto-container field)
                      (:vector `(plusp (length val_)))
@@ -651,7 +707,7 @@ Parameters:
                     (eq (proto-kind field) :map))
             `((defun-inline ,external-has-function-name (obj_)
                 (,internal-has-function-name obj_))
-              (export '(,external-has-function-name))))
+              (export-file-symbols '(,external-has-function-name))))
 
         ;; Clear function
         ;; Map type clear functions are created in make-map-accessor-forms.
@@ -659,9 +715,9 @@ Parameters:
         ,@(unless (eq (proto-kind field) :map)
             `((defun-inline ,clear-function-name (obj_)
                 ,(when index
-                   `(setf (bit (,is-set-accessor obj_) ,index) 0))
+                   `(set-bit (,is-set-accessor obj_) ,index 0))
                 ,(if bool-index
-                     `(setf (bit (,bit-field-name obj_) ,bool-index) ,(if default-form 1 0))
+                     `(set-bit (,bit-field-name obj_) ,bool-index ,(if default-form 1 0))
                      `(setf (,hidden-accessor-name obj_) ,default-form)))))
 
         ;; Cause (SLOT-NAME obj) to become (ACCESSOR-NAME obj)
@@ -673,9 +729,9 @@ Parameters:
         (set-field-accessor-functions ',proto-type ',public-slot-name)
 
         ,(unless (eq (proto-kind field) :map)
-           `(export '(,clear-function-name)))
+           `(export-file-symbols '(,clear-function-name)))
 
-        (export '(,public-accessor-name)))))
+        (export-file-symbols '(,public-slot-name ,public-accessor-name)))))
 
 (defun make-repeated-field-accessors (proto-type field)
   "Make and return forms that define functions that accesses a proto
@@ -725,7 +781,7 @@ Parameters:
                    (type fixnum ,n))
           (the ,field-type
                (let ((length (length (,public-accessor-name ,obj))))
-                 (when (i< length ,n)
+                 (when (or (i< ,n 0) (i<= length ,n))
                    (protobuf-error "Repeated field ~S is length ~D but element ~D was requested."
                                    ',public-slot-name length ,n))
                  ,(if (eq (proto-container field) :vector)
@@ -738,9 +794,9 @@ Parameters:
           (,nth-method-name ,nth-function-name)       ; (<nthfn> n obj)
           (,push-method-name ,push-function-name))    ; (<pushfn> elt obj)
 
-        (export '(,push-method-name ,push-function-name
-                  ,nth-function-name ,nth-method-name
-                  ,length-function-name ,length-method-name))))))
+        (export-file-symbols '(,push-method-name ,push-function-name
+                               ,nth-function-name ,nth-method-name
+                               ,length-function-name ,length-method-name))))))
 
 (defun make-oneof-accessor-forms (proto-type oneof)
   "Make and return forms that define accessor functions for a oneof and its fields.
@@ -781,7 +837,10 @@ Paramters:
 
         ;; Special oneof forms are only created when ONEOF is not synthetic.
         ,(unless (oneof-descriptor-synthetic-p oneof)
-           `(export '(,case-function-name ,external-has-function-name ,clear-function-name)))
+           `(export-file-symbols '(,public-slot-name
+                                   ,case-function-name
+                                   ,external-has-function-name
+                                   ,clear-function-name)))
 
         ;; Fields inside of a oneof need special accessors, since they need to consult
         ;; with the oneof struct. This creates those special accessors for each field.
@@ -846,9 +905,10 @@ Paramters:
 
                   (set-field-accessor-functions ',proto-type ',public-slot-name)
 
-                  (export '(,external-has-function-name
-                            ,clear-function-name
-                            ,public-accessor-name))))))))))
+                  (export-file-symbols '(,public-slot-name
+                                         ,external-has-function-name
+                                         ,clear-function-name
+                                         ,public-accessor-name))))))))))
 
 (defun make-map-accessor-forms (proto-type public-slot-name slot-name field)
   "This creates forms that define map accessors which are type safe. Using these will
@@ -911,11 +971,12 @@ function) then there is no guarantee on the serialize function working properly.
           (,overloaded-accessor-name ,public-accessor-name)
           (,overloaded-remover-name ,public-remove-name))
 
-        (export '(,public-accessor-name
-                  ,public-remove-name
-                  ,clear-function-name
-                  ,overloaded-accessor-name
-                  ,overloaded-remover-name))))))
+        (export-file-symbols '(,(proto-class field)
+                               ,public-accessor-name
+                               ,public-remove-name
+                               ,clear-function-name
+                               ,overloaded-accessor-name
+                               ,overloaded-remover-name))))))
 
 (defun make-structure-class-forms-lazy (proto-type field public-slot-name)
   "Makes forms for the lazy fields of a proto message using STRUCTURE-CLASS.
@@ -961,12 +1022,18 @@ function) then there is no guarantee on the serialize function working properly.
                                           ;; its %%bytes field.
                                           (%deserialize ',(proto-class field) ,bytes nil nil)
                                           ,field-element))))
-                             (setf (,hidden-accessor-name ,obj)
-                                   ,(if vectorp
-                                        `(map 'vector #',maybe-deserialize
-                                              (the vector ,field-obj))
-                                        `(mapcar #',maybe-deserialize ,field-obj))))))))))
-        ,@(make-common-forms-for-structure-class proto-type public-slot-name slot-name field)))))
+                             ,(if vectorp
+                                  (with-gensyms (vec idx)
+                                    `(let ((,vec (the vector ,field-obj)))
+                                       (dotimes (,idx (length ,vec))
+                                         (setf (aref ,vec ,idx)
+                                               (,maybe-deserialize (aref ,vec ,idx))))
+                                       ,vec))
+                                  `(setf (,hidden-accessor-name ,obj)
+                                         (mapcar #',maybe-deserialize ,field-obj))))))))))
+        ,@(make-common-forms-for-structure-class proto-type public-slot-name slot-name field)
+        ,@(when (proto-container field)
+            (make-repeated-field-accessors proto-type field))))))
 
 (defun make-structure-class-forms-non-lazy (proto-type field public-slot-name)
   "Makes forms for the non-lazy fields of a proto message.
@@ -979,7 +1046,7 @@ function) then there is no guarantee on the serialize function working properly.
          (public-accessor-name (proto-slot-function-name proto-type public-slot-name :get))
          (hidden-accessor-name (fintern "~A-~A" proto-type slot-name))
          (bool-index (proto-bool-index field))
-         (bit-field-name (fintern "~A-%%BOOL-VALUES" proto-type))
+         (bit-field-name (when bool-index (fintern "~A-%%BOOL-VALUES" proto-type)))
          (field-type (proto-type field))
          (accessor-return-type
           (cond ((eq (proto-container field) :vector)
@@ -992,7 +1059,7 @@ function) then there is no guarantee on the serialize function working properly.
       `((defun-inline ,public-accessor-name (obj_)
           (the ,accessor-return-type
                ,(if bool-index
-                    `(plusp (bit (,bit-field-name obj_) ,bool-index))
+                    `(bit-set-p (,bit-field-name obj_) ,bool-index)
                     `(,hidden-accessor-name obj_))))
 
         ,@(make-common-forms-for-structure-class
@@ -1018,10 +1085,6 @@ function) then there is no guarantee on the serialize function working properly.
   (setf (gethash 'boolean defaults) nil)
   (setf (gethash 'string defaults) "")
   (setf (gethash 'byte-vector defaults) '(make-byte-vector 0 :adjustable t))
-
-  ;; Home grown types
-  (setf (gethash 'cl:keyword defaults) :default-keyword)
-  (setf (gethash 'cl:symbol defaults) nil)
   defaults))
 
 (defun get-default-form (type default container kind)
@@ -1039,7 +1102,7 @@ function) then there is no guarantee on the serialize function working properly.
         ((not (member default (list $empty-default nil)))
          default)
         ((eq container :vector)
-         `(make-array 0 :element-type ',type
+         `(make-array 0 :element-type ',(pick-vector-element-type type)
                         :adjustable t
                         :fill-pointer 0))
         ((eq container :list) nil)
@@ -1049,7 +1112,9 @@ function) then there is no guarantee on the serialize function working properly.
          '(make-hash-table))
         ((or possible-default
              (eq type 'cl:boolean))
-         possible-default))))
+         possible-default)
+        ((eq kind :enum)
+         (enum-default-value type)))))
 
 (defun make-structure-class-forms (proto-type slots non-lazy-fields lazy-fields oneofs)
   "Makes the definition forms for the define-message macro.
@@ -1064,9 +1129,10 @@ function) then there is no guarantee on the serialize function working properly.
          (hidden-constructor-name (fintern "%MAKE-~A" proto-type))
          (public-lazy-slot-names (mapcar #'proto-external-field-name lazy-fields))
          (public-non-lazy-slot-names (mapcar #'proto-external-field-name non-lazy-fields))
-         (is-set-name (fintern "~A-%%IS-SET" proto-type))
-         (clear-is-set-name (fintern "~A.CLEAR-%%IS-SET" proto-type))
-         (additional-slots '(%%is-set))
+         (has-is-set-p (find '%%is-set slots :key #'field-data-internal-slot-name))
+         (is-set-name (when has-is-set-p (fintern "~A-%%IS-SET" proto-type)))
+         (clear-is-set-name (when has-is-set-p (fintern "~A.CLEAR-%%IS-SET" proto-type)))
+         (additional-slots (when has-is-set-p '(%%is-set)))
          (oneof-fields (loop for oneof in oneofs
                              append (coerce (oneof-descriptor-fields oneof) 'list))))
     (with-gensyms (obj)
@@ -1151,10 +1217,11 @@ function) then there is no guarantee on the serialize function working properly.
              ,obj))
 
          ;; Define clear functions.
-         (defun ,clear-is-set-name (,obj)
-           (fill (,is-set-name ,obj) 0))
+         ,@(when has-is-set-p
+             `((defun ,clear-is-set-name (,obj)
+                 (clear-bits (,is-set-name ,obj)))))
 
-         (export '(,public-constructor-name ,is-set-name))
+         (export-file-symbols '(,public-constructor-name ,@(when is-set-name `(,is-set-name))))
          ,@(let ((impl (fintern "CLEAR<~A>" proto-type)))
              `((defun ,impl (m)
                  (setf (message-%%skipped-bytes m) nil)
@@ -1186,7 +1253,18 @@ function) then there is no guarantee on the serialize function working properly.
        (not (member '(:repeated :list) field :test #'equal))
        (not (member '(:repeated :vector) field :test #'equal))))
 
-(defmacro define-message (type (&key name alias-for options)
+(defun message-qualified-name (type name)
+  "Compute the qualified name for a message descriptor with class symbol TYPE and proto name NAME."
+  (let* ((sym-name (symbol-name type))
+         (dot-pos (position #\. sym-name :from-end t))
+         (parent-desc (or (and dot-pos
+                               (find-message-descriptor
+                                (find-symbol (subseq sym-name 0 dot-pos)
+                                             (symbol-package type))))
+                          *current-file-descriptor*)))
+    (make-qualified-name parent-desc name)))
+
+(defmacro define-message (type (&key name options)
                           &body fields &environment env)
   "Define a new protobuf message type.
 
@@ -1195,49 +1273,47 @@ function) then there is no guarantee on the serialize function working properly.
    NAME - Optional symbol used to override the defaultly generated protobuf message name.
      This is supplied automatically by protoc-gen-cl-pb when TYPE cannot be accurately
      converted back to a camelCase name.
-   ALIAS-FOR - If supplied, no Lisp struct is defined. Instead, the message is used
-     as an alias for a class that already exists. This feature is intended to be
-     used to define messages that will be serialized from existing Lisp classes;
-     unless you get the slot names or readers exactly right for each field,
-     trying to (de)serialize into a Lisp object won't work.
    OPTIONS - A set of keyword/value pairs, both of which are strings.
    FIELDS - Either field specs of the form (name :index n :type t ...) or
      define-{message,enum,oneof,map} forms. See process-field for more info."
   (let* ((name    (or name (class-name->proto type)))
          (options (loop for (key val) on options by #'cddr
                         collect (make-option (if (symbolp key) (slot-name->proto key) key) val)))
-         (msg-desc (make-instance 'message-descriptor
+         (msg-desc (make-message-descriptor
                                   :class type
                                   :name  name
-                                  :qualified-name (make-qualified-name
-                                                   (or *current-message-descriptor*
-                                                       *current-file-descriptor*)
-                                                   name)
-                                  :alias-for alias-for
+                                  :qualified-name (message-qualified-name type name)
                                   :options (remove-options options "default" "packed")))
          (field-offset 0)
-         (*current-message-descriptor* msg-desc)
          (bool-count (count-if #'non-repeated-bool-field fields))
          (bool-index -1)
-         (bool-values (make-array bool-count :element-type 'bit :initial-element 0)))
+         (bool-values (make-bit-field bool-count)))
+    ;; Register the message descriptor early so nested messages can find it.
+    (record-protobuf-object type msg-desc :message)
     (with-collectors ((slots collect-slot)
                       (forms collect-form)
                       ;; The typedef needs to be first in forms otherwise ccl warns.
                       ;; We'll collect them separately and splice them in first.
                       (type-forms collect-type-form)
+                      ;; Defer any hand-written nested define-extend forms until
+                      ;; after this message's extension ranges, defstruct, and
+                      ;; descriptor registration are complete.
+                      (extend-forms collect-extend-form)
                       (lazy-fields collect-lazy-field)
                       (non-lazy-fields collect-non-lazy-field)
                       (oneofs collect-oneof))
       (dolist (field fields)
         (case (car field)
-          ((define-message define-extend define-enum)
+          ((define-message define-enum)
            (let ((result (macroexpand-1 field env)))
              (assert (eq (car result) 'progn) ()
                      "The macroexpansion for ~S failed" field)
              (map () #'collect-type-form (cdr result))))
+          ((define-extend)
+           (collect-extend-form field))
           ((define-map)
-           (destructuring-bind (definer extra-field extra-slot)
-               (macroexpand-1 field env)
+           (multiple-value-bind (definer extra-field extra-slot)
+               (process-map field msg-desc)
              (collect-form definer)
              (collect-slot extra-slot)
              (collect-non-lazy-field extra-field)
@@ -1247,15 +1323,12 @@ function) then there is no guarantee on the serialize function working properly.
              (let* ((to (etypecase to
                           (integer to)
                           (symbol (if (string-equal to "MAX") +max-field-number+ to))))
-                    (ext-desc (make-instance 'extension-descriptor
+                    (ext-desc (make-extension-descriptor
                                              :from from
                                              :to (if (eq to 'max) +max-field-number+ to))))
                (push ext-desc (proto-extensions msg-desc)))))
           ((define-oneof)
-           (destructuring-bind (&optional progn oneof-desc)
-               (macroexpand-1 field env)
-             (assert (eq progn 'progn) ()
-                     "The macroexpansion for ~S failed in DEFINE-MESSAGE" field)
+           (let ((oneof-desc (process-oneof field msg-desc)))
              (when oneof-desc
                (push oneof-desc (proto-oneofs msg-desc))
                (collect-oneof oneof-desc))))
@@ -1263,12 +1336,15 @@ function) then there is no guarantee on the serialize function working properly.
            ;; It's a regular field. Note that groups generate both a nested
            ;; message and a field with :kind :group.
            (multiple-value-bind (field-desc slot idx offset-p)
-               (process-field field :alias-for alias-for
+               (process-field field :parent-desc msg-desc
                                     :field-offset field-offset
                                     :bool-index (when (non-repeated-bool-field field)
-                                                  (incf bool-index))
-                                    :bool-values bool-values)
+                                                  (incf bool-index)))
              (declare (ignore idx))
+             (when (and (proto-bool-index field-desc)
+                        (proto-default field-desc)
+                        (not (eq (proto-default field-desc) $empty-default)))
+               (set-bit bool-values (proto-bool-index field-desc) 1))
              (when offset-p
                (incf field-offset))
              (if (proto-lazy-p field-desc)
@@ -1283,56 +1359,219 @@ function) then there is no guarantee on the serialize function working properly.
       ;; Not required, but this will have the proto-fields serialized
       ;; in the order they were defined.
       (setf (proto-fields msg-desc) (nreverse (proto-fields msg-desc)))
-      ;; One extra slot for the make-message-with-bytes feature.
-      (collect-slot
-       (make-field-data
-        :internal-slot-name '%%bytes
-        :external-slot-name '%%bytes
-        :type '(or null (simple-array (unsigned-byte 8)))
-        :initarg :%%bytes
-        :initform nil))
 
       (unless (= bool-index -1)
-        (collect-slot
-         (make-field-data
-          :internal-slot-name '%%bool-values
-          :external-slot-name '%%bool-values
-          :type `(simple-bit-vector ,bool-count)
-          :initarg :%%bool-values
-          :container :vector
-          :initform `(make-array ,bool-count :element-type 'bit
-                                             :initial-contents ,bool-values))))
+        (collect-slot (make-bit-field-slot '%%bool-values bool-count bool-values)))
 
-      ;; todo(jgodbout): Storing the is-set vector as N >= 1 slots of
-      ;; type sb-ext:word rather than 1 slot as a bit-vector would reduce
-      ;; the memory reads by 1 per slot access.
-      (collect-slot
-       (make-field-data
-        :internal-slot-name '%%is-set
-        :external-slot-name '%%is-set
-        :type `(simple-bit-vector ,field-offset)
-        :initarg :%%is-set
-        :container :vector
-        :initform `(make-array ,field-offset
-                               :element-type 'bit
-                               :initial-element 0)))
-      (if alias-for
-          ;; If we've got an alias, define a type that is the subtype of the Lisp class so that
-          ;; typep and subtypep work.  Unless alias-for is a type which is not yet defined (as is
-          ;; usually the case), in which case just define a vacuous type for the message.
-          (unless (or (eq type alias-for) (find-class type nil))
-            (let* ((alias-class (find-class alias-for nil))
-                   (alias-type (or (and alias-class (class-name alias-class))
-                                   t)))
-              (collect-type-form `(deftype ,type () ',alias-type))
-              (collect-form `(record-protobuf-object ',alias-for ,msg-desc :message))))
-          ;; If no alias, define the class now
-          (collect-type-form
-           (make-structure-class-forms type slots non-lazy-fields lazy-fields oneofs)))
+      (when (plusp field-offset)
+        (collect-slot (make-bit-field-slot '%%is-set field-offset)))
+      (collect-type-form
+       (make-structure-class-forms type slots non-lazy-fields lazy-fields oneofs))
       ;; Register it by the full symbol name.
-      (record-protobuf-object type msg-desc :message)
       (collect-form `(record-protobuf-object ',type ,msg-desc :message))
+      ;; Expand any nested define-extend forms now that msg-desc has its
+      ;; extension ranges and registration form in place.
+      (dolist (ext-field extend-forms)
+        (let ((result (macroexpand-1 ext-field env)))
+          (assert (eq (car result) 'progn) ()
+                  "The macroexpansion for ~S failed" ext-field)
+          (map () #'collect-form (cdr result))))
       `(progn ,@type-forms ,@forms))))
+
+(defun record-extension-fields (type new-fields &optional options)
+  "Merge NEW-FIELDS (a list of extension field-descriptor structs) into the
+   live message-descriptor for TYPE in *MESSAGES*, recording a fresh
+   message-descriptor with :FIELD-VECT NIL so cached field maps are invalidated.
+   Existing extension entries matching by field number or external field name
+   are replaced non-destructively so reloading an extension file is idempotent.
+   If OPTIONS is non-nil, its option-descriptors are merged into the descriptor."
+  (let* ((message (find-message-descriptor type :error-p t))
+         (fields (copy-list (proto-fields message)))
+         (extended-fields (copy-list (proto-extended-fields message))))
+    (assert (eq type (proto-class message)) ()
+            "The type ~S doesn't match the type of the message being extended ~S"
+            type message)
+    (dolist (field new-fields)
+      (let ((idx (proto-index field))
+            (ext-name (proto-external-field-name field)))
+        (assert (index-within-extensions-p idx message) ()
+                "The index ~D is not in range for extending ~S"
+                idx (proto-class message))
+        (let ((existing-by-index (find idx fields :key #'proto-index)))
+          (when existing-by-index
+            (assert (eq (proto-kind existing-by-index) :extends) ()
+                    "Extension ~S (index ~D) collides with non-extension field ~S on ~S"
+                    ext-name idx (proto-external-field-name existing-by-index) type)))
+        (flet ((matches-p (existing)
+                 (or (eql (proto-index existing) idx)
+                     (and (eq (proto-kind existing) :extends)
+                          (eq (proto-external-field-name existing) ext-name)))))
+          (let ((existing (find-if #'matches-p fields)))
+            (if existing
+                (progn
+                  (assert (eq (proto-kind existing) :extends) ()
+                          "Extension ~S (index ~D) collides with non-extension field ~S on ~S"
+                          ext-name idx (proto-external-field-name existing) type)
+                  (setf fields (substitute field existing fields :count 1))
+                  (setf fields (remove-if (lambda (f)
+                                            (and (not (eq f field)) (matches-p f)))
+                                          fields)))
+                (setf fields (append fields (list field)))))
+          (let ((existing-ext (find-if #'matches-p extended-fields)))
+            (if existing-ext
+                (progn
+                  (setf extended-fields (substitute field existing-ext extended-fields :count 1))
+                  (setf extended-fields (remove-if (lambda (f)
+                                                     (and (not (eq f field)) (matches-p f)))
+                                                   extended-fields)))
+                (setf extended-fields (append extended-fields (list field))))))))
+    (let* ((merged-options
+            (remove-options
+             (if options
+                 (append (remove-if (lambda (opt)
+                                      (find (proto-name opt) options
+                                            :key #'proto-name :test #'option-name=))
+                                    (proto-options message))
+                         (copy-list options))
+                 (copy-list (proto-options message)))
+             "default" "packed"))
+           (updated (make-message-descriptor
+                     :class (proto-class message)
+                     :name (proto-name message)
+                     :qualified-name (proto-qualified-name message)
+                     :fields fields
+                     :oneofs (copy-list (proto-oneofs message))
+                     :field-vect nil
+                     :extensions (copy-list (proto-extensions message))
+                     :extended-fields extended-fields
+                     :options merged-options
+                     :message-type :extends)))
+      (record-protobuf-object type updated :message)
+      updated)))
+
+#+sbcl
+(progn (sb-ext:define-load-time-global *extension-fields*
+           (make-hash-table :weakness :key :test #'eq :synchronized t)
+         "Map of message to populated extension fields")
+       ;; "It's an error to call {get,set,clear}-extension on a non-extendable object."
+       ;; so we track which types support those operations.
+       (sb-ext:define-load-time-global *extensible-types* (make-hash-table :test #'eq)
+         "Set of extensible messages"))
+#-sbcl
+(progn (defvar *extension-fields* (tg:make-weak-hash-table :weakness :key :test #'eq)) ; NOLINT
+       (defvar *extensible-types* (make-hash-table :test #'eq))) ; NOLINT
+
+(defun get-extension (object slot)
+  "Returns the value of the extended slot SLOT in OBJECT."
+  (declare (structure-object object) (symbol slot))
+  (let ((extensions (gethash object *extension-fields*)))
+    ;; Use CDR of a cons so that we never have to SETF in the hash-table again for OBJECT
+    ;; after it has any extension fields.
+    (let ((cell (assoc slot (cdr extensions) :test #'eq)))
+      (when cell
+        (return-from get-extension (cdr cell)))))
+  (let* ((defaults (gethash (type-of object) *extensible-types*))
+         (field (assoc slot defaults :test #'eq)))
+    (unless field
+      (error "No method for GET-EXTENSION on ~S and ~S" object slot))
+    (let ((def (cdr field)))
+      (if (functionp def) (funcall def) def))))
+
+;;; Note that for SBCL we explicitly do not support arena-allocated messages
+;;; with extension fields in them. The global hash-table of extension slots
+;;; would erroneously point to an arena. The only way to implement extensible
+;;; messages is with an alist hanging off the message.
+;;;
+(defun set-extension (object slot value)
+  "Sets the value of the extended slot SLOT to VALUE in OBJECT."
+  (declare (structure-object object) (symbol slot))
+  (let* ((ht *extension-fields*)
+         (extensions (gethash object ht))
+         (alist (cdr extensions)))
+    (let ((found (assoc slot alist :test #'eq))) ; fast path, no locking
+      (when found (return-from set-extension (setf (cdr found) value))))
+    (unless (assoc slot (gethash (type-of object) *extensible-types*) :test #'eq)
+      (error "No method for SET-EXTENSION on ~S and ~S" object slot))
+    #+sbcl
+    (progn
+      ;; Ensure that an EXTENSIONS header cons exists for this object.
+      (unless extensions
+        (sb-ext:with-locked-hash-table (ht)
+          (unless (setf extensions (gethash object ht)) ; locked double-check
+            (setf extensions (list nil))
+            (setf (gethash object ht) extensions)))
+        (setf alist (cdr extensions))
+        (let ((found (assoc slot alist :test #'eq))) ; ALIST could still be NIL, that's fine
+          (when found (return-from set-extension (setf (cdr found) value)))))
+      ;; No cell existed for this extension. Atomically add one.
+      (let ((cell (cons slot value)))
+        (loop
+          (let* ((new (cons cell alist))
+                 (actual-old (sb-ext:cas (cdr extensions) alist new)))
+            (if (eq alist actual-old) (return))
+            (setq alist actual-old)
+            (let ((found (assoc slot alist :test #'eq)))
+              (when found (return (setf (cdr found) value))))))))
+    #-sbcl
+    (if extensions
+        (setf (cdr extensions) (acons slot value alist))
+        (setf (gethash object ht) (list nil (cons slot value)))))
+  value)
+
+(defun clear-extension (object slot)
+  "Clears the value of the extended slot SLOT from OBJECT."
+  (declare (structure-object object) (symbol slot))
+  (let* ((extensions (gethash object *extension-fields*))
+         (alist (cdr extensions))
+         (cell (assoc slot alist :test #'eq)))
+    (when cell
+      ;; We cannot remove OBJECT from *EXTENSION-FIELDS*. Unless the entire
+      ;; SET-EXTENSION function were under the mutex, there would be a race:
+      ;; a thread could compare-and-swap the CDR of EXTENSIONS to non-NIL
+      ;; just as we've decided that OBJECT could be removed.
+      #+sbcl ; atomically remove the extension cell
+      (loop
+        (let* ((new (remove cell alist :test #'eq))
+               (actual-old (sb-ext:cas (cdr extensions) alist new)))
+          (if (eq alist actual-old) (return))
+          (setq alist actual-old
+                cell (assoc slot alist :test #'eq))
+          (unless cell
+            (return-from clear-extension nil))))
+      #-sbcl
+      (setf (cdr extensions) (remove cell alist :test #'eq))
+      (return-from clear-extension t)))
+  (let ((defaults (gethash (type-of object) *extensible-types*)))
+    (unless (assoc slot defaults :test #'eq)
+      (error "No method for CLEAR-EXTENSION on ~S and ~S" object slot))))
+
+(defun has-extension (object slot)
+  "Returns true iff there is an extended slot named SLOT in OBJECT."
+  (declare (symbol slot))
+  (let ((extensions (gethash object *extension-fields*)))
+    (if (assoc slot (cdr extensions) :test #'eq) t nil)))
+
+(defun note-extensible-type (type field default accessor-name type-checker)
+  "Record DEFAULT (a constant value or zero-arg thunk) for FIELD in TYPE.
+Also define ACCESSOR-NAME as a function and (SETF ACCESSOR-NAME) using TYPE-CHECKER"
+  (declare (symbol type field) (function type-checker))
+  (let* ((dictionary (gethash type *extensible-types*))
+         (cell (assoc field dictionary :test #'eq)))
+    (if cell
+        (setf (cdr cell) default)
+        (setf (gethash type *extensible-types*) (acons field default dictionary))))
+  ;; We install EXT$ accessors via (SETF FDEFINITION) rather than top-level DEFUN.
+  ;; protoc-gen-cl-pb ignores the enclosing message scope for nested extensions,
+  ;; so multiple nested extensions with the same field name in one file (notably
+  ;; MessageSet's message_set_extension) collide on the same symbol and accessor
+  ;; name, which would trigger a compile-file duplicate-definition warning.
+  ;; Colliding nested extensions do not actually work (later definitions clobber
+  ;; earlier type-checkers/defaults and share one slot key); a real fix requires
+  ;; qualifying nested extension names in protoc-gen-cl-pb.
+  (setf (fdefinition `(setf ,accessor-name))
+        (lambda (value object) (set-extension object field (funcall type-checker value))))
+  (setf (fdefinition accessor-name) (lambda (object) (get-extension object field)))
+  t)
 
 (defmacro define-extend (type (&key name options) &body fields)
   "Define an extension to the message named TYPE. See define-message for descriptions of the
@@ -1340,29 +1579,14 @@ function) then there is no guarantee on the serialize function working properly.
   (let* ((name (or name (class-name->proto type)))
          (options (loop for (key val) on options by #'cddr
                         collect (make-option (if (symbolp key) (slot-name->proto key) key) val)))
-         (message (find-message-descriptor type)) ; should pass :error-p t here instead
-         (alias-for (and message (proto-alias-for message)))
-         (extends (and message
-                       (make-instance
-                        'message-descriptor
-                        :class  (proto-class message)
-                        :name   (proto-name message)
-                        :qualified-name (proto-qualified-name message)
-                        :alias-for alias-for
-                        :fields   (copy-list (proto-fields message))
-                        :extensions (copy-list (proto-extensions message))
-                        :options  (remove-options
-                                   (or options (copy-list (proto-options message)))
-                                   "default" "packed")
-                        :message-type :extends))) ; this message is an extension
-         ;; Only now can we bind *current-message-descriptor* to the new extended message
-         (*current-message-descriptor* extends))
+         (message (find-message-descriptor type))) ; should pass :error-p t here instead
     (assert message ()
             "There is no message named ~A to extend" name)
     (assert (eq type (proto-class message)) ()
             "The type ~S doesn't match the type of the message being extended ~S"
             type message)
-    (with-collectors ((forms collect-form))
+    (with-collectors ((forms collect-form)
+                      (new-fields collect-new-field))
       (loop for field in fields
             with new-slot = nil
             with new-field = nil
@@ -1371,7 +1595,7 @@ function) then there is no guarantee on the serialize function working properly.
                              '(define-enum define-message define-extend define-extension)))
                 () "The body of ~S can only contain field and group definitions" 'define-extend)
         (multiple-value-bind (field-desc slot idx)
-            (process-field field :alias-for alias-for)
+            (process-field field :parent-desc message)
           (assert (index-within-extensions-p idx message) ()
                   "The index ~D is not in range for extending ~S"
                   idx (proto-class message))
@@ -1383,49 +1607,43 @@ function) then there is no guarantee on the serialize function working properly.
                  ;; The field name
                  (fname (field-data-external-slot-name new-slot))
                  (accessor-name (fintern "EXT$~A$~A" fname type))
-                 (stable (fintern "~A-VALUES" sname))
                  (stype (field-data-type new-slot))
                  (reader (or (field-data-accessor new-slot)
                              (symbol-name sname)))
                  (default (field-data-initform new-slot)))
-            ;; For the extended slots, each slot gets its own table
-            ;; keyed by the object, which lets us avoid having a slot in each
-            ;; instance that holds a table keyed by the slot name
+            ;; Extended slot values live in the global *EXTENSION-FIELDS* weak
+            ;; hash table (keyed by object, mapping to a header cons whose CDR
+            ;; is an alist of (field-name . value)), avoiding a slot in each
+            ;; message instance.
             ;; Multiple 'define-extends' on the same class in the same image
-            ;; will result in harmless redefinitions, so squelch the warnings.
+            ;; do not actually do the right thing! Caveat emptor.
             (collect-form
-             `(without-redefinition-warnings ()
-                (let ((,stable (tg:make-weak-hash-table :weakness :key :test #'eq)))
-                  (defun ,accessor-name (object)
-                    (gethash object ,stable ,default))
-                  (defun (setf ,accessor-name) (value object)
-                    #-ccl (declare (type ,stype value))
-                    (setf (gethash object ,stable) value))
-                  (defmethod get-extension ((object ,type) (slot (eql ',fname)))
-                    (values (gethash object ,stable ,default)))
-                  (defmethod set-extension ((object ,type) (slot (eql ',fname)) value)
-                    (setf (gethash object ,stable) value))
-                  (defmethod has-extension ((object ,type) (slot (eql ',fname)))
-                    (nth-value 1 (gethash object ,stable)))
-                  (defmethod clear-extension ((object ,type) (slot (eql ',fname)))
-                    (remhash object ,stable)))
+             `(progn
+                (note-extensible-type
+                   ',type ',fname
+                   ,(if (constantp default) default `(lambda () ,default))
+                   ',accessor-name
+                   #+ccl #'identity ; it complains about forward-ref'd types
+                   #-ccl (lambda (x) (the ,stype x)))
                 (define-overloads standard ,type
                   ;; the name on the left becomes the name on the right
-                  ,reader ,accessor-name)))))
+                  ,reader ,accessor-name)))
+            (collect-form `(export-file-symbols '(,fname ,accessor-name)))))
         (setf (proto-kind new-field) :extends)
-        (appendf (proto-fields extends) (list new-field))
-        (appendf (proto-extended-fields extends) (list new-field)))
-      (collect-form `(record-protobuf-object ',type ,extends :message))
+        (collect-new-field new-field))
+      (record-extension-fields type new-fields options)
+      (collect-form `(record-extension-fields ',type ',new-fields ',options))
       `(progn ,@forms))))
 
 (defun index-within-extensions-p (index message)
+  "Return true if field INDEX falls within any extension range of MESSAGE."
   (let ((extensions (proto-extensions message)))
     (some #'(lambda (ext)
               (and (i>= index (proto-extension-from ext))
                    (i<= index (proto-extension-to ext))))
           extensions)))
 
-(defun process-field (field &key alias-for field-offset bool-index bool-values)
+(defun process-field (field &key parent-desc field-offset bool-index)
   "Process one field descriptor within 'define-message' or 'define-extend'.
    Returns a field-descriptor object, a defstruct slot form, the field number,
    and a boolean indicating whether FIELD has an offset.
@@ -1441,15 +1659,12 @@ function) then there is no guarantee on the serialize function working properly.
      :lazy - Determines whether to lazily deserialize the field with respect to the proto API.
      :label - One of (:repeated :vector), (:repeated :list), (:optional), (:required).
      :kind - One of :enum :map :scalar :group :message :extends
-   ALIAS-FOR is to determine if this is an alias for a difference field.
+   PARENT-DESC: The enclosing message-descriptor.
    FIELD-OFFSET is an internal concept of the index of a field
      in a proto-message.
    BOOL-INDEX: nil if this is not a simple (non-repeated) boolean field.
-     If this is a simple boolean field, this is the index into the bit vector of all
-     simple boolean fields (i.e., the bool-values argument).
-   BOOL-VALUES: A bit-vector holding all boolean values for a message.
-     On exit this vector holds the correct default value for FIELD if it is a
-     simple boolean field."
+     If this is a simple boolean field, this is the index into the bit-field of all
+     simple boolean fields."
   (destructuring-bind (slot &key type name (default nil default-p) packed lazy
                             json-name index label kind field-presence &allow-other-keys)
       field
@@ -1463,49 +1678,46 @@ function) then there is no guarantee on the serialize function working properly.
                (offset (and (eq field-presence :explicit)
                             (not (eq label :repeated))
                             field-offset))
-               (default
-                (if default-p
-                    default
-                    $empty-default))
                (default (if default-p default $empty-default))
-               (cslot (unless alias-for
-                        ;; Enum type specifiers might not be loaded.
-                        ;; Seems like this could be fixed...
-                        (let ((type (if (eq kind :enum) 'keyword type)))
-                          (make-field-data
-                           :internal-slot-name internal-slot-name
-                           :external-slot-name slot
-                           :type
-                           (cond ((and (eq label :repeated) (eq repeated-storage-type :vector))
-                                  `(vector-of ,type))
-                                 ((and (eq label :repeated) (eq repeated-storage-type :list))
-                                  `(list-of ,type))
-                                 ((member kind '(:message :group))
-                                  `(or null ,type))
-                                 (t `,type))
-                           :accessor slot
-                           :initarg (kintern (symbol-name slot))
-                           :container (when (eq label :repeated) repeated-storage-type)
-                           :kind kind
-                           :initform
-                           (cond ((eq label :repeated)
-                                  ;; Repeated fields get a container for their elements
-                                  (if (eq repeated-storage-type :vector)
-                                      `(make-array 5 :fill-pointer 0 :adjustable t)
-                                      nil))
-                                 ((and (not default-p)
-                                       (eq label :optional)
-                                       ;; Use unbound for booleans only
-                                       (not (eq type 'boolean)))
-                                  nil)
-                                 (default-p `,default))))))
-               (field (make-instance
-                       'field-descriptor
+               (cslot ;; Enum type specifiers might not be loaded.
+                      ;; Seems like this could be fixed...
+                      (let ((type (if (eq kind :enum) '(or keyword sfixed32) type)))
+                        (make-field-data
+                         :internal-slot-name internal-slot-name
+                         :external-slot-name slot
+                         :type
+                         (cond ((and (eq label :repeated) (eq repeated-storage-type :vector))
+                                `(vector-of ,type))
+                               ((and (eq label :repeated) (eq repeated-storage-type :list))
+                                `(list-of ,type))
+                               ((member kind '(:message :group))
+                                `(or null ,type))
+                               (t `,type))
+                         :accessor slot
+                         :initarg (kintern (symbol-name slot))
+                         :container (when (eq label :repeated) repeated-storage-type)
+                         :kind kind
+                         :initform
+                         (cond ((eq label :repeated)
+                                ;; Repeated fields get a container for their elements
+                                (if (eq repeated-storage-type :vector)
+                                    `(make-array 0 :element-type
+                                                 ',(pick-vector-element-type type)
+                                                 :adjustable t
+                                                 :fill-pointer 0)
+                                    nil))
+                               ((and (not default-p)
+                                     (eq label :optional)
+                                     ;; Use unbound for booleans only
+                                     (not (eq type 'boolean)))
+                                nil)
+                               (default-p `,default)))))
+               (field (make-field-descriptor
                        :name (or name (slot-name->proto slot))
                        :type (if (eq kind :enum) (enum-open-type type) type)
                        :kind kind
                        :class type
-                       :qualified-name (make-qualified-name *current-message-descriptor*
+                       :qualified-name (make-qualified-name parent-desc
                                                             (or name (slot-name->proto slot)))
                        :label label
                        :index index
@@ -1520,30 +1732,30 @@ function) then there is no guarantee on the serialize function working properly.
                        :lazy (and lazy t)
                        :bool-index bool-index
                        :field-presence field-presence)))
-          (when (and bool-index default (not (eq default $empty-default)))
-            (setf (bit bool-values bool-index) 1))
           (values field cslot index (and offset t)))))))
 
 (defparameter *rpc-call-function* nil
   "The function that implements RPC client-side calls. This function must have a signature
-   matching (channel method request response &key callback). Set this when an RPC package that uses
-   cl-protobufs is loaded.")
+   matching (channel method request response &key callback timeout metadata). Set this when an RPC
+   package that uses cl-protobufs is loaded.")
 
 (defparameter *rpc-streaming-client-function* nil
   "This function should implement the dispatch calls for client side streaming calls. This function
-   must have a signature matching (type &key channel method request call) and have methods for types
-   in :start :send :receive :close :cleanup. Set this when an RPC package that uses cl-protobufs is
-   loaded.")
+   must have a signature matching (type &key channel method request call timeout metadata) and have
+   methods for types in :start :send :receive :close :cleanup. Set this when an RPC package that
+   uses cl-protobufs is loaded.")
 
 (defparameter *rpc-streaming-server-function* nil
   "This function should implement the dispatch calls for server side streaming calls. This function
-   must have a signature matching (type &key channel method request call) and have methods for types
-   in :send :receive :receive-close :send-status. Set this when an RPC package that uses
-   cl-protobufs is loaded.")
+   must have a signature matching (type &key channel method request call timeout metadata) and have
+   methods for types in :send :receive :receive-close :send-status. Set this when an RPC package
+   that uses cl-protobufs is loaded.")
 
 (defmacro assert-rpc-function-defined (symbol)
   "Assert that SYMBOL is not NIL, otherwise signal an error."
   `(assert ,symbol () (format nil "~a is not bound to an RPC function." ',symbol)))
+
+(#+sbcl sb-ext:defglobal #-sbcl defvar *use-client-side-generic-functions* nil)
 
 (defmacro define-service (type (&key name options source-location) &body method-specs)
   "Define a service named TYPE and a generic function for each method.
@@ -1552,28 +1764,30 @@ function) then there is no guarantee on the serialize function working properly.
    SOURCE-LOCATION is an optional source location.
 
    The body is a set of METHOD-SPECS of the form (name (input-type [=>] output-type) &key options).
-   INPUT-TYPE and OUTPUT-TYPE may also be of the form (type &key name)."
+   INPUT-TYPE and OUTPUT-TYPE may also be of the form (type &key name stream)."
   (let* ((name    (or name (class-name->proto type)))
          (options (loop for (key val) on options by #'cddr
                         collect
                         (make-option (if (symbolp key) (slot-name->proto key) key) val)))
-         (service (make-instance 'service-descriptor
-                                 :class type
-                                 :name  name
-                                 :qualified-name (make-qualified-name *current-file-descriptor*
-                                                                      name)
-                                 :options options
-                                 :source-location source-location))
+         (service (make-service-descriptor
+                   :class type
+                   :name  name
+                   :qualified-name (make-qualified-name *current-file-descriptor*
+                                                        name)
+                   :options options
+                   :source-location source-location))
          (index 0))
     (with-collectors ((forms collect-form))
       (dolist (method method-specs)
         (destructuring-bind (function (&rest types) &key name options)
             method
           (let* ((input-type   (first types))
-                 (output-type  (if (string= (string (second types)) "=>")
+                 (has-arrow-p  (and (symbolp (second types))
+                                    (string= (symbol-name (second types)) "=>")))
+                 (output-type  (if has-arrow-p
                                    (third types)
                                    (second types)))
-                 (streams-type (if (string= (string (second types)) "=>")
+                 (streams-type (if has-arrow-p
                                    (getf (cdddr types) :streams)
                                    (getf (cddr  types) :streams)))
                  (input-name (and (listp input-type)
@@ -1605,8 +1819,7 @@ function) then there is no guarantee on the serialize function working properly.
                  (client-fn (intern (nstring-upcase (format nil "CALL-~A" function)) package))
                  (old-server-fn (intern (nstring-upcase (format nil "~A-IMPL" function)) package))
                  (server-fn (intern (nstring-upcase (format nil "~A" function)) package))
-                 (method  (make-instance
-                           'method-descriptor
+                 (method  (make-method-descriptor
                            :class function
                            :name  (or name (class-name->proto function))
                            :qualified-name (make-qualified-name *current-file-descriptor*
@@ -1651,23 +1864,21 @@ function) then there is no guarantee on the serialize function working properly.
               ;; or calling the callback with the response as an argument (if asynchronous).
               ;; It will also deserialize the response so that the client code sees the
               ;; response as an application object.
-              (collect-form
-               `(defgeneric ,client-fn (,vchannel ,vrequest
-                                        &key ,vcallback ,vresponse ,vtimeout ,vmetadata)
-                  #+(or ccl)
-                  (declare (values ,output-type))
-                  (:method (,vchannel ,vrequest
-                            &key ,vcallback ,vresponse ,vtimeout ,vmetadata)
-                    (declare (ignorable ,vchannel ,vcallback ,vresponse
-                                        ,vtimeout ,vmetadata))
-                    (assert-rpc-function-defined *rpc-call-function*)
-                    (funcall *rpc-call-function* ,vchannel ',method ,vrequest ,vresponse
-                             :callback ,vcallback
-                             :timeout ,vtimeout
-                             :metadata ,vmetadata))))
+              (let ((ll `(,vchannel ,vrequest &key ,vcallback ,vresponse
+                                    ,vtimeout ,vmetadata))
+                    (body
+                     `((assert-rpc-function-defined *rpc-call-function*)
+                       (funcall *rpc-call-function* ,vchannel ',method ,vrequest ,vresponse
+                                :callback ,vcallback :timeout ,vtimeout :metadata ,vmetadata))))
+                (collect-form
+                 (if *use-client-side-generic-functions*
+                     `(defgeneric ,client-fn ,ll
+                        #+(or ccl) (declare (values ,output-type))
+                        (:method ,ll ,@body))
+                     `(defun ,client-fn ,ll ,@body))))
               (when (or input-streaming output-streaming)
                 (let ((start-call
-                       (intern (string-upcase (format nil "~A/START" function))
+                       (intern (nstring-upcase (format nil "~A/START" function))
                                package))
                       (send-call
                        (intern (nstring-upcase (format nil "~A/SEND" function))
@@ -1694,11 +1905,12 @@ function) then there is no guarantee on the serialize function working properly.
                        (intern (nstring-upcase (format nil "~A/SERVER-SEND-STATUS" function))
                                package)))
                   (collect-form
-                   `(defun ,start-call (,vchannel &key ,vtimeout)
-                      (declare (ignorable ,vtimeout))
+                   `(defun ,start-call (,vchannel &key ,vtimeout ,vmetadata)
                       (assert-rpc-function-defined *rpc-streaming-client-function*)
-                      (funcall *rpc-streaming-client-function*
-                               :start :channel ,vchannel :method ',method)))
+                      (apply *rpc-streaming-client-function*
+                             :start :channel ,vchannel :method ',method
+                             (nconc (when ,vtimeout (list :timeout ,vtimeout))
+                                    (when ,vmetadata (list :metadata ,vmetadata))))))
                   (collect-form
                    `(defun ,send-call (,call ,vrequest)
                       (assert-rpc-function-defined *rpc-streaming-client-function*)
@@ -1761,8 +1973,9 @@ function) then there is no guarantee on the serialize function working properly.
                                #+(or ccl)
                                (declare (values ,output-type))))
               (collect-form `(defgeneric ,server-fn
-              ,(if input-streaming `(,call) `(,vrequest ,call))
+                                 ,(if input-streaming `(,call) `(,vrequest ,call))
                                #+(or ccl)
-                               (declare (values ,output-type))))))))
+                               (declare (values ,output-type))))
+              (collect-form `(export '(,client-fn ,server-fn) ,package))))))
       (collect-form `(record-protobuf-object ',type ,service :service))
       `(progn ,@forms))))

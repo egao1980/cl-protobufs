@@ -37,6 +37,8 @@
 (pi:add-file-descriptor #P"source_context.proto" 'source_context)
 )
 
-(cl:export '(file-name
-source-context
-source_context))
+(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+  (cl:export '(source_context)))
+
+(pi:export-file-symbols '(file-name
+source-context))

@@ -37,6 +37,8 @@
 (pi:add-file-descriptor #P"field_mask.proto" 'field_mask)
 )
 
-(cl:export '(field-mask
-field_mask
+(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+  (cl:export '(field_mask)))
+
+(pi:export-file-symbols '(field-mask
 paths))

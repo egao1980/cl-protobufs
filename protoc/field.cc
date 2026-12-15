@@ -7,16 +7,16 @@
 #include "field.h"
 
 #include <map>
+#include <string>
 
-#include "absl/log/absl_log.h"
-#include <google/protobuf/descriptor.pb.h>
-#include <google/protobuf/descriptor.h>
-#include <google/protobuf/extension_set.h>
-#include "absl/strings/str_cat.h"
+#include <absl/log/absl_log.h>
+#include <absl/strings/str_cat.h>
 #include "proto2-descriptor-extensions.pb.h"
 #include "literals.h"
 #include "names.h"
-#include "absl/base/log_severity.h"
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/descriptor.pb.h>
+#include <google/protobuf/extension_set.h>
 
 namespace google {
 namespace protobuf {
@@ -25,67 +25,63 @@ namespace cl_protobufs {
 namespace {
 const std::string FieldLispType(const FieldDescriptor* field) {
   std::string type;
-  if (field->options().HasExtension(lisp_type)) {
-    type = field->options().GetExtension(lisp_type);
-  } else {
-    switch (field->type()) {
-      case FieldDescriptor::TYPE_DOUBLE:
-        type = "cl:double-float";
-        break;
-      case FieldDescriptor::TYPE_FLOAT:
-        type = "cl:float";
-        break;
-      case FieldDescriptor::TYPE_INT64:
-        type = "cl-protobufs:int64";
-        break;
-      case FieldDescriptor::TYPE_UINT64:
-        type = "cl-protobufs:uint64";
-        break;
-      case FieldDescriptor::TYPE_INT32:
-        type = "cl-protobufs:int32";
-        break;
-      case FieldDescriptor::TYPE_FIXED64:
-        type = "cl-protobufs:fixed64";
-        break;
-      case FieldDescriptor::TYPE_FIXED32:
-        type = "cl-protobufs:fixed32";
-        break;
-      case FieldDescriptor::TYPE_BOOL:
-        type = "cl:boolean";
-        break;
-      case FieldDescriptor::TYPE_STRING:
-        type = "cl:string";
-        break;
-      case FieldDescriptor::TYPE_GROUP:
-      case FieldDescriptor::TYPE_MESSAGE:
-        type = QualifiedMessageLispName(field->message_type(), field->file());
-        break;
-      case FieldDescriptor::TYPE_BYTES:
-        type = "cl-protobufs:byte-vector";
-        break;
-      case FieldDescriptor::TYPE_UINT32:
-        type = "cl-protobufs:uint32";
-        break;
-      case FieldDescriptor::TYPE_ENUM:
-        type = QualifiedEnumLispName(field->enum_type(), field->file());
-        break;
-      case FieldDescriptor::TYPE_SFIXED32:
-        type = "cl-protobufs:sfixed32";
-        break;
-      case FieldDescriptor::TYPE_SFIXED64:
-        type = "cl-protobufs:sfixed64";
-        break;
-      case FieldDescriptor::TYPE_SINT32:
-        type = "cl-protobufs:sint32";
-        break;
-      case FieldDescriptor::TYPE_SINT64:
-        type = "cl-protobufs:sint64";
-        break;
-      default:
-        ABSL_LOG(FATAL) << "Unsupported FileDescriptorType: "
-                   << field->DebugString();
-        break;
-    }
+  switch (field->type()) {
+    case FieldDescriptor::TYPE_DOUBLE:
+      type = "cl:double-float";
+      break;
+    case FieldDescriptor::TYPE_FLOAT:
+      type = "cl:float";
+      break;
+    case FieldDescriptor::TYPE_INT64:
+      type = "cl-protobufs:int64";
+      break;
+    case FieldDescriptor::TYPE_UINT64:
+      type = "cl-protobufs:uint64";
+      break;
+    case FieldDescriptor::TYPE_INT32:
+      type = "cl-protobufs:int32";
+      break;
+    case FieldDescriptor::TYPE_FIXED64:
+      type = "cl-protobufs:fixed64";
+      break;
+    case FieldDescriptor::TYPE_FIXED32:
+      type = "cl-protobufs:fixed32";
+      break;
+    case FieldDescriptor::TYPE_BOOL:
+      type = "cl:boolean";
+      break;
+    case FieldDescriptor::TYPE_STRING:
+      type = "cl:string";
+      break;
+    case FieldDescriptor::TYPE_GROUP:
+    case FieldDescriptor::TYPE_MESSAGE:
+      type = QualifiedMessageLispName(field->message_type(), field->file());
+      break;
+    case FieldDescriptor::TYPE_BYTES:
+      type = "cl-protobufs:byte-vector";
+      break;
+    case FieldDescriptor::TYPE_UINT32:
+      type = "cl-protobufs:uint32";
+      break;
+    case FieldDescriptor::TYPE_ENUM:
+      type = QualifiedEnumLispName(field->enum_type(), field->file());
+      break;
+    case FieldDescriptor::TYPE_SFIXED32:
+      type = "cl-protobufs:sfixed32";
+      break;
+    case FieldDescriptor::TYPE_SFIXED64:
+      type = "cl-protobufs:sfixed64";
+      break;
+    case FieldDescriptor::TYPE_SINT32:
+      type = "cl-protobufs:sint32";
+      break;
+    case FieldDescriptor::TYPE_SINT64:
+      type = "cl-protobufs:sint64";
+      break;
+    default:
+      ABSL_LOG(FATAL) << "Unsupported FileDescriptorType: "
+                      << field->DebugString();
+      break;
   }
   return type;
 }
@@ -150,7 +146,7 @@ const std::string FieldLispKind(const FieldDescriptor* field) {
       break;
     default:
       ABSL_LOG(FATAL) << "Unsupported FileDescriptorType: "
-                 << field->DebugString();
+                      << field->DebugString();
       break;
   }
   return proto_kind;
@@ -224,18 +220,27 @@ const std::string FieldLispDefault(const FieldDescriptor* field) {
 }
 }  // namespace
 
-const std::string FieldLispName(const FieldDescriptor* field) {
-  if (field->options().HasExtension(lisp_slot)) {
-    return field->options().GetExtension(lisp_slot);
-  } else if (field->type() == FieldDescriptor::TYPE_GROUP &&
-             internal::cpp::IsGroupLike(*field)) {
+bool IsMessageSetExtension(const FieldDescriptor* extension) {
+  return extension->is_extension() &&
+         extension->containing_type() != nullptr &&
+         extension->containing_type()->options().message_set_wire_format();
+}
+
+std::string FieldLispName(const FieldDescriptor* field) {
+  std::string name;
+  if (field->type() == FieldDescriptor::TYPE_GROUP &&
+      internal::cpp::IsGroupLike(*field)) {
     // For groups the field name and message name are derived from the same
     // string. For "group FooBar {" the field name is "foobar" so we use the
     // message name instead, to get the correct hyphenation.
-    return ToLispName(field->message_type()->name());
+    name = ToLispName(field->message_type()->name());
   } else {
-    return ToLispName(field->name());
+    name = ToLispName(field->name());
   }
+  if (field->is_extension() && field->extension_scope() != nullptr) {
+    return absl::StrCat(MessageLispName(field->extension_scope()), ".", name);
+  }
+  return name;
 }
 
 void GenerateField(io::Printer* printer, const FieldDescriptor* field) {
@@ -284,6 +289,9 @@ void GenerateField(io::Printer* printer, const FieldDescriptor* field) {
 void GenerateExtension(io::Printer* printer,
                        const FieldDescriptor* extension,
                        const FileDescriptor* file) {
+  if (IsMessageSetExtension(extension)) {
+    return;
+  }
   printer->Print(
       "\n(pi:define-extend $name$ ()",
       "name", QualifiedMessageLispName(extension->containing_type(), file));

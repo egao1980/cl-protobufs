@@ -1,0 +1,166 @@
+# @file ci.yml
+---
+name: CI
+on:
+  push:
+    branches: [ master ]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        lisp: [ sbcl, ccl, abcl ]
+
+    steps:
+      - name: Update apt package list
+        run: sudo apt-get update
+
+      - name: Download ccl
+        if: matrix.lisp == 'ccl'
+        run: |
+          curl -o ccl.tar.gz --location 'https://github.com/Clozure/ccl/releases/download/v1.14/ccl-1.14-linuxx86.tar.gz'
+          tar -xzf ccl.tar.gz
+
+      - name: Download sbcl
+        if: matrix.lisp == 'sbcl'
+        run: sudo apt-get install -y sbcl
+
+      - name: Download ABCL
+        if: matrix.lisp == 'abcl'
+        run: |
+          sudo apt-get install -y ant
+          git clone https://github.com/armedbear/abcl.git
+          cd abcl
+          ant
+
+      - name: Cache Quicklisp
+        id: cache-quicklisp
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: quicklisp
+          key: ${{ runner.os }}-quicklisp-${{ matrix.lisp }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-quicklisp-${{ matrix.lisp }}-
+
+      - name: Download quicklisp
+        run: |
+          if [ ! -f "$GITHUB_WORKSPACE/quicklisp/setup.lisp" ]; then
+            curl -o quicklisp.lisp 'https://beta.quicklisp.org/quicklisp.lisp'
+          fi
+
+      - name: Install quicklisp
+        run: |
+          if [ -f "$GITHUB_WORKSPACE/quicklisp/setup.lisp" ]; then
+            echo "Quicklisp already installed."
+          else
+            if [ "${{ matrix.lisp }}" = "ccl" ]; then
+              ./ccl/lx86cl64 --load quicklisp.lisp --eval "(quicklisp-quickstart:install :path \"$GITHUB_WORKSPACE/quicklisp/\") (quit)"
+              ./ccl/lx86cl64 --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql-util:without-prompting (ql:add-to-init-file)) (quit)'
+            elif [ "${{ matrix.lisp }}" = "sbcl" ]; then
+              sbcl --noinform --non-interactive --load quicklisp.lisp --eval "(quicklisp-quickstart:install :path \"$GITHUB_WORKSPACE/quicklisp/\")"
+              sbcl --noinform --non-interactive --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql-util:without-prompting (ql:add-to-init-file))'
+            else
+              ./abcl/abcl --batch --load quicklisp.lisp --eval "(quicklisp-quickstart:install :path \"$GITHUB_WORKSPACE/quicklisp/\") (quit)"
+              ./abcl/abcl --batch --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql-util:without-prompting (ql:add-to-init-file)) (quit)'
+            fi
+          fi
+
+      - name: Download repo
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: quicklisp/local-projects/cl-protobufs
+          persist-credentials: false
+
+      - name: Add cl-protobufs/protoc/build to path
+        run: echo "$GITHUB_WORKSPACE/quicklisp/local-projects/cl-protobufs/protoc/build" >> $GITHUB_PATH
+
+      - name: Cache C++ dependencies
+        id: cache-cpp
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            abseil-cpp
+            protobuf
+          key: ${{ runner.os }}-cpp-deps-v36-absl20250512-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-cpp-deps-v36-absl20250512-
+
+      - name: Download and install Abseil
+        run: |
+          set -ex
+          if [ ! -d "$GITHUB_WORKSPACE/abseil-cpp" ]; then
+            git clone --recursive -b 20250512.1 https://github.com/abseil/abseil-cpp $GITHUB_WORKSPACE/abseil-cpp
+          fi
+          cd $GITHUB_WORKSPACE/abseil-cpp
+          sudo cmake . -DCMAKE_CXX_STANDARD=17 -DABSL_ENABLE_INSTALL=ON
+          sudo make -j$(nproc)
+          sudo make install -j$(nproc)
+          sudo ldconfig
+
+      - name: Download and install protobuf
+        run: |
+          set -ex
+          if [ ! -d "protobuf" ]; then
+            git clone --recursive -b 36.x https://github.com/protocolbuffers/protobuf
+          fi
+          cd protobuf
+          mkdir -p build && cd build
+          cmake -DCMAKE_CXX_STANDARD=17 -Dprotobuf_BUILD_TESTS=OFF -DCMAKE_INSTALL_PREFIX=/usr/local/ ..
+          sudo make install -j$(nproc)
+          sudo ldconfig
+          mkdir -p $GITHUB_WORKSPACE/quicklisp/local-projects/cl-protobufs/google/protobuf
+          cp /usr/local/include/google/protobuf/*.proto $GITHUB_WORKSPACE/quicklisp/local-projects/cl-protobufs/google/protobuf/
+
+      - name: Cache protoc plugin
+        id: cache-protoc-plugin
+        uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: quicklisp/local-projects/cl-protobufs/protoc/build
+          key: ${{ runner.os }}-protoc-plugin-v36-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-protoc-plugin-v36-
+
+      - name: Install protoc plug-in
+        run: |
+          cd $GITHUB_WORKSPACE/quicklisp/local-projects/cl-protobufs/protoc
+          mkdir -p build && cd build
+          cmake .. -DCMAKE_CXX_STANDARD=17
+          cmake --build . --target install --parallel $(nproc)
+
+      - name: Load and run tests
+        run: |
+          export PATH="$PATH:$GITHUB_WORKSPACE/quicklisp/local-projects/cl-protobufs/protoc/build/"
+          status=0
+          if [ "${{ matrix.lisp }}" = "ccl" ]; then
+            ./ccl/lx86cl64 --batch --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :trivial-benchmark)' --eval '(ql:quickload :cl-base64)' --eval '(ql:quickload :local-time)' --eval '(ql:quickload :babel)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(ql:quickload :cl-protobufs)' --eval '(asdf:test-system :cl-protobufs)' --eval '(ccl:quit 0)' >> report || status=$?
+          elif [ "${{ matrix.lisp }}" = "sbcl" ]; then
+            sbcl --noinform --non-interactive --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :trivial-benchmark)' --eval '(ql:quickload :cl-base64)' --eval '(ql:quickload :local-time)' --eval '(ql:quickload :babel)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(ql:quickload :cl-protobufs)' --eval '(asdf:test-system :cl-protobufs)' >> report || status=$?
+          else
+            ./abcl/abcl --batch --load "$GITHUB_WORKSPACE/quicklisp/setup.lisp" --eval '(ql:quickload :clunit2)' --eval '(ql:quickload :trivial-benchmark)' --eval '(ql:quickload :cl-base64)' --eval '(ql:quickload :local-time)' --eval '(ql:quickload :babel)' --eval '(setf clunit:*clunit-report-format* :tap)' --eval '(ql:quickload :cl-protobufs)' --eval '(asdf:test-system :cl-protobufs)' >> report || status=$?
+          fi
+          test -f report
+          if [ "$status" -ne 0 ] || grep -q "not ok" report; then
+            python3 -c '
+          import re
+          text = open("report", errors="replace").read()
+          detailed = list(re.finditer(r"not ok \d+ - [^\n#]+#\s+Suite:", text))
+          hits = detailed or list(re.finditer(r"not ok", text))
+          print(f"Found {len(detailed)} failing assertions ({len(hits)} shown, report size {len(text)} bytes):")
+          for m in hits[:20]:
+              print("---")
+              print(text[max(0, m.start() - 80):m.end() + 500])
+          if not hits:
+              print(text[-4000:])
+          '
+            exit 1
+          fi
+          cat report
+          grep -q "ok" report
