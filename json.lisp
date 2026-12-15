@@ -6,22 +6,47 @@
 
 (defpackage #:cl-protobufs.json
   (:use #:cl
-        #:cl-protobufs
-        #:cl-protobufs.implementation)
-  ;; Shadow fmt from cl-protobufs text-format.
+        #:cl-protobufs)
+  ;; Shadow fmt from cl-protobufs text-format so ~/cl-protobufs.json:fmt/
+  ;; can coexist with ~/cl-protobufs:fmt/.
   (:shadow #:fmt)
   (:export #:print-json
            #:parse-json
-           #:fmt)
-  (:local-nicknames
-   (#:pi #:cl-protobufs.implementation)
-   (#:google #:cl-protobufs.google.protobuf)
-   (#:wkt #:cl-protobufs.well-known-types)))
+           #:fmt))
 
-(in-package #:cl-protobufs.json)
+(in-package #:cl-protobufs.implementation)
 
 ;;; This file implements the protobuf JSON parser and printer.
 ;;; The exported symbols are parse-json and print-json.
+
+(defun-inline special-json-p (type)
+  "Check if the message TYPE has a special JSON mapping."
+  (if (member type '(cl-protobufs.google.protobuf:any
+                     cl-protobufs.google.protobuf:timestamp
+                     cl-protobufs.google.protobuf:duration
+                     cl-protobufs.google.protobuf:struct
+                     cl-protobufs.google.protobuf:value
+                     cl-protobufs.google.protobuf:field-mask
+                     cl-protobufs.google.protobuf:list-value
+                     cl-protobufs.google.protobuf:bool-value
+                     cl-protobufs.google.protobuf:string-value
+                     cl-protobufs.google.protobuf:bytes-value
+                     cl-protobufs.google.protobuf:double-value
+                     cl-protobufs.google.protobuf:float-value
+                     cl-protobufs.google.protobuf:int32-value
+                     cl-protobufs.google.protobuf:int64-value
+                     cl-protobufs.google.protobuf:u-int32-value
+                     cl-protobufs.google.protobuf:u-int64-value))
+      t
+      nil))
+
+(defun write-newline-and-indent (stream count)
+  "Write a newline followed by COUNT spaces to STREAM."
+  (declare #-abcl (type stream stream)
+           (type fixnum count))
+  (write-char #\Newline stream)
+  (loop repeat count
+        do (write-char #\Space stream)))
 
 (defun print-json (object &key (pretty-print-p t) (stream *standard-output*)
                           (camel-case-p t) (numeric-enums-p nil))
@@ -36,8 +61,12 @@ Parameters:
   STREAM: The stream to print to.
   CAMEL-CASE-P: If true print proto field names in camelCase.
   NUMERIC-ENUMS-P: If true, use enum numeric values rather than names."
-  (print-json-impl object (when pretty-print-p 0) stream camel-case-p numeric-enums-p
-                   nil))
+  (let ((*print-circle* nil)
+        (*print-pretty* nil)
+        (*print-base* 10)
+        (*print-radix* nil))
+    (print-json-impl object (when pretty-print-p 0) stream camel-case-p numeric-enums-p
+                     nil)))
 
 (defun print-json-impl (object indent stream camel-case-p numeric-enums-p
                         spliced-p)
@@ -64,67 +93,78 @@ Parameters:
     (when (special-json-p type)
       (print-special-json object type stream indent camel-case-p numeric-enums-p)
       (return-from print-json-impl))
-    (unless spliced-p
-      (format stream "{")
-      (when indent (format stream "~%")))
-    ;; Boolean that tracks if a field is printed. Used for printing commas
-    ;; correctly. If this object is spliced into an existing JSON object, then
-    ;; a field has been already printed, so always print a comma.
-    (let ((field-printed spliced-p))
-      (dolist (field (proto-fields message))
-        (when (if (eq (slot-value field 'pi::kind) :extends)
-                  (has-extension object (slot-value field 'external-field-name))
-                  (has-field object (slot-value field 'pi::external-field-name)))
-          (let* ((name (if camel-case-p
-                           (pi::proto-json-name field)
-                           (proto-name field)))
-                 (type (proto-class field))
-                 (value
-                   (if (eq (slot-value field 'pi::kind) :extends)
-                       (get-extension object (slot-value field 'pi::external-field-name))
-                       (proto-slot-value object (slot-value field 'pi::external-field-name)))))
-            (if field-printed
-                (format stream ",")
-                (setf field-printed t))
-            (if indent
-                (format stream "~&~V,0T\"~A\": " (+ indent 2) name)
-                (format stream "\"~A\":" name))
-            (if (not (eq (proto-label field) :repeated))
-                (print-field-to-json value type (and indent (+ indent 2))
-                                     stream camel-case-p numeric-enums-p)
-                (let (repeated-printed)
-                  (format stream "[")
-                  (pi::doseq (v value)
-                    (if repeated-printed
-                        (format stream ",")
-                        (setf repeated-printed t))
-                    (when indent (format stream "~&~V,0T" (+ indent 4)))
-                    (print-field-to-json v type (and indent (+ indent 4))
-                                         stream camel-case-p numeric-enums-p))
-                  (if indent
-                      (format stream "~&~V,0T]" (+ indent 2))
-                      (format stream "]")))))))
-      (dolist (oneof (pi::proto-oneofs message))
-        (let* ((oneof-data (slot-value object (pi::oneof-descriptor-internal-name oneof)))
-               (set-field (pi::oneof-set-field oneof-data)))
-          (when set-field
-            (let* ((field-desc (aref (pi::oneof-descriptor-fields oneof) set-field))
-                   (type (proto-class field-desc))
-                   (value (pi::oneof-value oneof-data))
-                   (name (if camel-case-p
-                             (pi::proto-json-name field-desc)
-                             (proto-name field-desc))))
-              (if field-printed
-                  (format stream ",")
-                  (setf field-printed t))
-              (if indent
-                  (format stream "~&~V,0T\"~A\": " (+ indent 2) name)
-                  (format stream "\"~A\":" name))
-              (print-field-to-json value type (and indent (+ indent 2))
-                                   stream camel-case-p numeric-enums-p))))))
-    (if indent
-        (format stream "~&~V,0T}" indent)
-        (format stream "}"))))
+    (let ((child-indent (and indent (i+ indent 2)))
+          (elem-indent (and indent (i+ indent 4))))
+      (unless spliced-p
+        (write-char #\{ stream))
+      ;; Boolean that tracks if a field is printed. Used for printing commas
+      ;; correctly. If this object is spliced into an existing JSON object, then
+      ;; a field has been already printed, so always print a comma.
+      (let ((field-printed spliced-p))
+        (dolist (field (proto-fields message))
+          (let ((slot (proto-external-field-name field))
+                (kind (proto-kind field)))
+            (when (if (eq kind :extends)
+                      (has-extension object slot)
+                      (has-field object slot))
+              (let* ((name (if camel-case-p
+                               (proto-json-name field)
+                               (proto-name field)))
+                     (ftype (proto-class field))
+                     (value (if (eq kind :extends)
+                                (get-extension object slot)
+                                (proto-slot-value object slot))))
+                (if field-printed
+                    (write-char #\, stream)
+                    (setf field-printed t))
+                (when child-indent
+                  (write-newline-and-indent stream child-indent))
+                (write-char #\" stream)
+                (write-string name stream)
+                (if child-indent
+                    (write-string "\": " stream)
+                    (write-string "\":" stream))
+                (if (not (eq (proto-label field) :repeated))
+                    (print-field-to-json value ftype child-indent
+                                         stream camel-case-p numeric-enums-p)
+                    (let ((repeated-printed nil))
+                      (write-char #\[ stream)
+                      (doseq (v value)
+                        (if repeated-printed
+                            (write-char #\, stream)
+                            (setf repeated-printed t))
+                        (when elem-indent
+                          (write-newline-and-indent stream elem-indent))
+                        (print-field-to-json v ftype elem-indent
+                                             stream camel-case-p numeric-enums-p))
+                      (when child-indent
+                        (write-newline-and-indent stream child-indent))
+                      (write-char #\] stream)))))))
+        (dolist (oneof (proto-oneofs message))
+          (let* ((oneof-data (slot-value object (oneof-descriptor-internal-name oneof)))
+                 (set-field (oneof-set-field oneof-data)))
+            (when set-field
+              (let* ((field-desc (aref (oneof-descriptor-fields oneof) set-field))
+                     (ftype (proto-class field-desc))
+                     (value (oneof-value oneof-data))
+                     (name (if camel-case-p
+                               (proto-json-name field-desc)
+                               (proto-name field-desc))))
+                (if field-printed
+                    (write-char #\, stream)
+                    (setf field-printed t))
+                (when child-indent
+                  (write-newline-and-indent stream child-indent))
+                (write-char #\" stream)
+                (write-string name stream)
+                (if child-indent
+                    (write-string "\": " stream)
+                    (write-string "\":" stream))
+                (print-field-to-json value ftype child-indent
+                                     stream camel-case-p numeric-enums-p))))))
+      (when indent
+        (write-newline-and-indent stream indent))
+      (write-char #\} stream))))
 
 (defun print-field-to-json (value type indent stream camel-case-p numeric-enums-p)
   "Print a field to JSON format.
@@ -136,50 +176,59 @@ Parameters:
   STREAM: The stream to print to.
   CAMEL-CASE-P: Passed recursively to PRINT-JSON.
   NUMERIC-ENUMS-P: Passed recursively to PRINT-ENUM-TO-JSON and PRINT-JSON."
-  (let ((descriptor (or (find-message-descriptor type)
-                        (find-enum-descriptor type)
-                        (find-map-descriptor type))))
+  (let (descriptor)
     (cond
-      ((pi::scalarp type)
+      ((scalarp type)
        (print-scalar-to-json value type stream))
-      ((typep descriptor 'pi::message-descriptor)
+      ((find-message-descriptor type)
        (print-json-impl value indent stream camel-case-p numeric-enums-p nil))
-      ((typep descriptor 'pi::enum-descriptor)
+      ((find-enum-descriptor type)
        (print-enum-to-json value type stream numeric-enums-p))
-      ((typep descriptor 'pi::map-descriptor)
+      ((setf descriptor (find-map-descriptor type))
        (print-map-to-json value descriptor indent
                           stream camel-case-p numeric-enums-p)))))
 
 (defun print-scalar-to-json (value type stream)
   "Print scalar VALUE of type TYPE to STREAM."
+  #-abcl (declare (type stream stream))
   (ecase type
     ((int32 fixed32 uint32 sfixed32 sint32)
-     (format stream "~D" value))
+     (princ value stream))
     ((int64 fixed64 uint64 sfixed64 sint64)
-     (format stream "\"~D\"" value))
+     (format stream "\"~A\"" value))
     ((float double-float)
      (format stream "~F" value))
     ((string)
-     (format stream "\"~A\"" value))
+     (write-json-escaped-string value stream))
     ((boolean)
-     (format stream "~A" (if value "true" "false")))
+     (write-string (if value "true" "false") stream))
     ((byte-vector)
-     (format stream "\"~A\"" (cl-base64:usb8-array-to-base64-string value)))
-    ((keyword)
-     (format stream "\"~A\"" value))
-    ((symbol)
-     (let ((*package* (find-package "COMMON-LISP")))
-       (format stream "\"~S\"" value)))))
+     (write-char #\" stream)
+     (cl-base64:usb8-array-to-base64-stream value stream)
+     (write-char #\" stream))))
 
 (defun print-enum-to-json (value type stream numeric-enums-p)
   "Print an enum VALUE of type TYPE to STREAM. If NUMERIC-ENUMS-P, then print the enums value
 rather than its name."
-  (when (eql type 'google:null-value)
-    (format stream "null")
+  #-abcl (declare (type stream stream))
+  (when (eql type 'cl-protobufs.google.protobuf:null-value)
+    (write-string "null" stream)
     (return-from print-enum-to-json))
   (if numeric-enums-p
-      (format stream "~D" (enum-keyword-to-int type value))
-      (format stream "\"~A\"" (pi::enum-name->proto value))))
+      (princ (enum-keyword-to-int type value) stream)
+      (let ((json-str (enum-keyword-to-json type value)))
+        (if json-str
+            (write-string json-str stream)
+            (let ((int-val (or (and (integerp value) value)
+                               (enum-keyword-to-int type value)
+                               (and (symbolp value)
+                                    (let* ((name (symbol-name value))
+                                           (dash (position #\- name :from-end t)))
+                                      (and dash (parse-integer name :start (1+ dash)
+                                                               :junk-allowed t)))))))
+              (if int-val
+                  (princ int-val stream)
+                  (write-json-escaped-string (the string (enum-name->proto value)) stream)))))))
 
 (defun print-map-to-json (value map-descriptor indent stream camel-case-p numeric-enums-p)
   "Print a map type to JSON.
@@ -190,26 +239,141 @@ Parameters:
   INDENT: If non-nil, the amount to indent when pretty-printing.
   STREAM: The stream to print to.
   CAMEL-CASE-P, NUMERIC-ENUMS-P: passed recursively to PRINT-FIELD-TO-JSON."
-  (format stream "{")
-  (when indent (format stream "~%"))
-  (let ((pair-printed nil))
+  #-abcl (declare (type stream stream))
+  (write-char #\{ stream)
+  (let ((pair-printed nil)
+        (child-indent (and indent (i+ indent 2)))
+        (key-type (proto-key-type map-descriptor))
+        (val-type (proto-value-type map-descriptor)))
     (loop for k being the hash-key of value using (hash-value v)
           do (if pair-printed
-                 (format stream ",")
+                 (write-char #\, stream)
                  (setf pair-printed t))
-             (if indent
-                 (format stream "~&~V,0T\"~A\": " (+ indent 2) k)
-                 (format stream "\"~A\":"  (write-to-string k)))
-             (print-field-to-json v (pi::proto-value-type map-descriptor)
-                                  (and indent (+ indent 2)) stream camel-case-p numeric-enums-p)))
-    (if indent
-        (format stream "~&~V,0T}" indent)
-        (format stream "}")))
+             (when child-indent
+               (write-newline-and-indent stream child-indent))
+             (cond ((eq key-type 'string)
+                    (write-json-escaped-string k stream))
+                   ((eq key-type 'boolean)
+                    (write-string (if k "\"true\"" "\"false\"") stream))
+                   (t
+                    (format stream "\"~A\"" k)))
+             (if child-indent
+                 (write-string ": " stream)
+                 (write-char #\: stream))
+             (print-field-to-json v val-type child-indent
+                                  stream camel-case-p numeric-enums-p)))
+  (when indent
+    (write-newline-and-indent stream indent))
+  (write-char #\} stream))
 
 ;;; Parse objects that were serialized using JSON format.
 
-;;; TODO(cgay): replace all assertions here with something that signals a
-;;; subtype of protobuf-error and shows current stream position.
+(defun build-json-field-map (msg-desc)
+  "Build a hash table mapping JSON and proto field names to field-descriptors for MSG-DESC."
+  (let ((table (make-hash-table :test #'equal)))
+    (flet ((put (key field)
+             (when (and key (plusp (length key)) (not (gethash key table)))
+               (setf (gethash key table) field))))
+      ;; Precedence matches (or (find-field-descriptor msg-desc name)
+      ;;                        (find-field-descriptor-by-json-name msg-desc name)).
+      (dolist (field (proto-fields msg-desc))
+        (put (proto-name field) field)
+        (put (proto-qualified-name field) field))
+      (dolist (oneof (proto-oneofs msg-desc))
+        (loop for field across (oneof-descriptor-fields oneof)
+              do (put (proto-name field) field)
+                 (put (proto-qualified-name field) field)))
+      (dolist (field (proto-fields msg-desc))
+        (put (proto-json-name field) field))
+      (dolist (oneof (proto-oneofs msg-desc))
+        (loop for field across (oneof-descriptor-fields oneof)
+              do (put (proto-json-name field) field))))
+    table))
+
+(defun-inline json-field-map (msg-desc)
+  "Return the cached name-to-field-descriptor hash table for MSG-DESC."
+  (or (proto-json-field-map msg-desc)
+      (setf (proto-json-field-map msg-desc)
+            (build-json-field-map msg-desc))))
+
+(defun unescape-json-chars (stream output)
+  "Read a JSON escape sequence after '\\' from STREAM and write character(s) to OUTPUT."
+  (declare (type stream stream output))
+  (let ((esc (read-char stream nil)))
+    (unless esc
+      (protobuf-error "End of stream reached while reading JSON escape at position ~D"
+                      (file-position stream)))
+    (let ((ch (cdr (assoc esc '#.*json-escapes*))))
+      (when ch
+        (write-char ch output)
+        (return-from unescape-json-chars)))
+    (unless (char= esc #\u)
+      (protobuf-error "Invalid JSON escape character ~S at position ~D"
+                      esc (file-position stream)))
+    (let ((code (read-fixed-hex-digits stream 4)))
+      (declare (type (unsigned-byte 16) code))
+      (cond ((<= #xD800 code #xDBFF)
+             (unless (and (eql (read-char stream nil) #\\)
+                          (eql (read-char stream nil) #\u))
+               (protobuf-error
+                "Unpaired UTF-16 high surrogate \\u~4,'0X at position ~D"
+                code (file-position stream)))
+             (let ((low (read-fixed-hex-digits stream 4)))
+               (declare (type (unsigned-byte 16) low))
+               (unless (<= #xDC00 low #xDFFF)
+                 (protobuf-error
+                  "Invalid UTF-16 low surrogate \\u~4,'0X after \\u~4,'0X at position ~D"
+                  low code (file-position stream)))
+               #.(if (>= char-code-limit #x110000)
+                     '(write-char
+                       (code-char (+ #x10000 (ash (- code #xD800) 10) (- low #xDC00)))
+                       output)
+                     '(progn
+                        (write-char (code-char code) output)
+                        (write-char (code-char low) output)))))
+            ((<= #xDC00 code #xDFFF)
+             (protobuf-error "Unpaired UTF-16 low surrogate \\u~4,'0X at position ~D"
+                             code (file-position stream)))
+            (t
+             (write-char (code-char code) output))))))
+
+(defun parse-json-string (stream)
+  "Parse an RFC 8259 double-quoted JSON string from STREAM and skip trailing whitespace."
+  (declare (type stream stream))
+  (let ((ch0 (read-char stream nil)))
+    (unless (eql ch0 #\")
+      (if ch0
+          (progn
+            (unread-char ch0 stream)
+            (protobuf-error "Expected '\"' to start JSON string, found ~S at position ~D"
+                            ch0 (file-position stream)))
+          (protobuf-error
+           "Unexpected end of stream while expecting JSON string at position ~D"
+           (file-position stream)))))
+  (prog1
+      (with-compact-output-to-string (s)
+        (loop for ch = (or (read-char stream nil)
+                           (protobuf-error
+                            "Unexpected end of stream while reading JSON string at position ~D"
+                            (file-position stream)))
+              until (char= ch #\")
+              do (cond ((char= ch #\\)
+                        (unescape-json-chars stream s))
+                       ((< (char-code ch) #x20)
+                        (protobuf-error
+                         "Unescaped control character ~S in JSON string at position ~D"
+                         ch (file-position stream)))
+                       (t
+                        (write-char ch s)))))
+    (skip-whitespace stream)))
+
+(defun expect-json-string (stream expected)
+  "Read a JSON string from STREAM and signal PROTOBUF-ERROR unless it equals EXPECTED."
+  (declare (type stream stream))
+  (let ((str (parse-json-string stream)))
+    (if (string= str expected)
+        str
+        (protobuf-error "No ~S found at position ~D" expected (file-position stream)))))
 
 (defun parse-json (type
                    &key (stream *standard-input*) ignore-unknown-fields-p)
@@ -221,229 +385,259 @@ Parameters:
   IGNORE-UNKNOWN-FIELDS-P: If true, then skip fields which are not defined in the
     message TYPE descriptor. Otherwise, throw an error."
   (declare (type symbol type))
-  (let ((message (find-message-descriptor type :error-p t)))
-    (parse-json-impl message stream ignore-unknown-fields-p nil)))
+  (let ((message (find-message-descriptor type :error-p t))
+        (*parse-comments* nil))
+    (with-top-level-recursion-limit
+      (parse-json-impl message stream ignore-unknown-fields-p nil))))
 
 (defun parse-json-impl (msg-desc stream ignore-unknown-fields-p spliced-p)
   "Parse a JSON formatted message with descriptor MSG-DESC from STREAM. If IGNORE-UNKNOWN-FIELDS-P
 is true, then skip fields which are not defined in MSG-DESC. Otherwise, throw an error. If
 SPLICED-P is true, then do not attempt to parse an opening bracket."
   (declare (type message-descriptor msg-desc))
-  (let ((object (funcall (pi::get-constructor-name
-                          (or (pi::proto-alias-for msg-desc)
-                              (proto-class msg-desc)))))
-        ;; Repeated slot names, tracks which slots need to be nreversed.
-        (rslots ()))
-    (when (special-json-p (proto-class msg-desc))
+  (let ((msg-class (proto-class msg-desc)))
+    (when (special-json-p msg-class)
       (return-from parse-json-impl
-        (parse-special-json (proto-class msg-desc)
-                            stream
-                            ignore-unknown-fields-p)))
-    (unless spliced-p
-      (pi::expect-char stream #\{))
-    (loop
-      (let* ((name  (pi::parse-string stream))
-             (field (or (find-field-descriptor msg-desc name)
-                        (find-field-descriptor-by-json-name msg-desc name)))
-             (type  (and field (proto-class field)))
-             (slot  (and field (pi::proto-external-field-name field))))
-        (pi::expect-char stream #\:)
-        (if (null field)
-            ;; If FIELD is null, then we assume that MSG-DESC describes a
-            ;; different version of the proto on the wire which doesn't
-            ;; have FIELD, and continue,
-            (if ignore-unknown-fields-p
-                (skip-json-value stream)
-                (error 'unknown-field-type
-                       :format-control "unknown field ~S encountered in message ~S"
-                       :format-arguments (list name msg-desc)))
-            (let (val error-p null-p)
-              (cond
-                ((eql (peek-char nil stream nil) #\n)
-                 (pi::expect-token-or-string stream "null")
-                 (setf null-p t))
-                ((eq (proto-label field) :repeated)
-                 (pi::expect-char stream #\[)
-                 (loop
-                   (multiple-value-bind (data err)
-                       (parse-value-from-json type :stream stream
-                                                   :ignore-unknown-fields-p ignore-unknown-fields-p)
-                     (if err
-                         (setf error-p t)
-                         (push data val)))
-                   (if (eql (peek-char nil stream nil) #\,)
-                       (pi::expect-char stream #\,)
-                       (return)))
-                 (pi::expect-char stream #\]))
-                (t (multiple-value-setq (val error-p)
+        (parse-special-json msg-class stream ignore-unknown-fields-p)))
+    (let ((object (funcall (get-constructor-name msg-class)))
+          (field-map (json-field-map msg-desc)))
+      (unless spliced-p
+        (expect-char stream #\{)
+        (when (eql (peek-char nil stream nil) #\})
+          (expect-char stream #\})
+          (return-from parse-json-impl object)))
+      (loop
+        (let* ((name (parse-json-string stream))
+               (field (gethash name field-map))
+               (type (and field (proto-class field)))
+               (slot (and field (proto-external-field-name field))))
+          (expect-char stream #\:)
+          (if (null field)
+              ;; If FIELD is null, then we assume that MSG-DESC describes a
+              ;; different version of the proto on the wire which doesn't
+              ;; have FIELD, and continue.
+              (if ignore-unknown-fields-p
+                  (skip-json-value stream)
+                  (error 'unknown-field-type
+                         :format-control "unknown field ~S encountered in message ~S"
+                         :format-arguments (list name msg-desc)))
+              (let (val error-p null-p)
+                (cond
+                  ((eql (peek-char nil stream nil) #\n)
+                   (expect-token-or-string stream "null")
+                   (setf null-p t))
+                  ((eq (proto-label field) :repeated)
+                   (expect-char stream #\[)
+                   (let* ((vector-p (eq (proto-container field) :vector))
+                          (extends-p (eq (proto-kind field) :extends))
+                          (vec (when (and vector-p slot)
+                                 (if extends-p
+                                     (get-extension object slot)
+                                     (proto-slot-value object slot)))))
+                     (unless (eql (peek-char nil stream nil) #\])
+                       (loop
+                         (multiple-value-bind (data err)
+                             (parse-value-from-json
+                              type :stream stream
+                              :ignore-unknown-fields-p ignore-unknown-fields-p)
+                           (cond (err (setf error-p t))
+                                 ((not vector-p)
+                                  (push data val))
+                                 (vec
+                                  (vector-push-extend data vec))))
+                         (if (eql (peek-char nil stream nil) #\,)
+                             (expect-char stream #\,)
+                             (return))))
+                     (expect-char stream #\])
+                     (setf val (if vector-p vec (nreverse val)))))
+                  (t
+                   (multiple-value-setq (val error-p)
                      (parse-value-from-json type
                                             :stream stream
                                             :ignore-unknown-fields-p ignore-unknown-fields-p))))
-              (cond
-                (null-p nil)
-                (error-p
-                 (unknown-field-type type field msg-desc)
-                 (return-from parse-json-impl))
-                ((eq (pi::proto-kind field) :map)
-                 (dolist (pair val)
-                   (setf (gethash (car pair) (proto-slot-value object slot))
-                         (cdr pair))))
-                (t
-                 (when slot
-                   (setf (proto-slot-value object slot) val)
-                   (when (eq (proto-label field) :repeated)
-                     (pushnew slot rslots))))))))
-      (if (eql (peek-char nil stream nil) #\,)
-        (pi::expect-char stream #\,)
-        (progn
-          (pi::expect-char stream #\})
-          (dolist (slot rslots)
-            (setf (proto-slot-value object slot)
-                  (nreverse (proto-slot-value object slot))))
-          (return-from parse-json-impl object))))))
+                (cond
+                  (null-p nil)
+                  (error-p
+                   (unknown-field-type type field msg-desc)
+                   (return-from parse-json-impl))
+                  ((eq (proto-kind field) :map)
+                   (dolist (pair val)
+                     (setf (gethash (car pair) (proto-slot-value object slot))
+                           (cdr pair))))
+                  ((eq (proto-kind field) :extends)
+                   (when slot
+                     (set-extension object slot val)))
+                  ;; Non-extension :vector elements were already appended above.
+                  ((eq (proto-container field) :vector))
+                  (t
+                   (when slot
+                     (setf (proto-slot-value object slot) val)))))))
+        (if (eql (peek-char nil stream nil) #\,)
+            (expect-char stream #\,)
+            (progn
+              (expect-char stream #\})
+              (return-from parse-json-impl object)))))))
+
+(defun parse-json-int-map-key (string key-type stream)
+  "Parse JSON map key STRING as a base-10 integer of protobuf KEY-TYPE from STREAM."
+  (let* ((len (length string))
+         (signed-p (not (member key-type '(uint32 fixed32 uint64 fixed64))))
+         (valid-start (and (plusp len)
+                           (or (digit-char-p (char string 0))
+                               (and signed-p
+                                    (char= (char string 0) #\-)
+                                    (> len 1)
+                                    (digit-char-p (char string 1)))))))
+    (when valid-start
+      (multiple-value-bind (val end) (parse-integer string :radix 10 :junk-allowed t)
+        (when (and val (= end len) (typep val key-type))
+          (return-from parse-json-int-map-key val))))
+    (protobuf-error "Invalid ~A map key ~S at position ~D"
+                    key-type string (file-position stream))))
 
 (defun parse-value-from-json (type &key (stream *standard-input*) ignore-unknown-fields-p)
   "Parse a single JSON value of type TYPE from STREAM. IGNORE-UNKNOWN-FIELDS-P is passed
    to recursive calls to PARSE-JSON-IMPL."
-  (let ((desc (or (find-message-descriptor type)
-                  (find-enum-descriptor type)
-                  (find-map-descriptor type))))
-    (cond ((pi::scalarp type)
+  (let (desc)
+    (cond ((scalarp type)
            (case type
-             ((float) (pi::parse-float stream))
-             ((double-float) (pi::parse-double stream :append-d0 t))
-             ((string) (pi::parse-string stream))
+             ((float) (parse-float stream))
+             ((double-float) (parse-double stream :append-d0 t))
+             ((string) (parse-json-string stream))
              ((boolean)
-              (let ((token (pi::parse-token stream)))
+              (let ((token (parse-token stream)))
                 (cond ((string= token "true") t)
                       ((string= token "false") nil)
                       ;; Parsing failed, return T as a second
                       ;; value to indicate a failure.
                       (t (values nil t)))))
              ((byte-vector)
-              (cl-base64:base64-string-to-usb8-array (pi::parse-string stream)))
+              (cl-base64:base64-string-to-usb8-array (parse-json-string stream)))
+             ((uint32 fixed32 uint64 fixed64)
+              (if (eql (peek-char nil stream nil) #\")
+                  (let (ret)
+                    (expect-char stream #\")
+                    (setf ret (parse-unsigned-int stream))
+                    (expect-char stream #\")
+                    ret)
+                  (parse-unsigned-int stream)))
              (otherwise
               (if (eql (peek-char nil stream nil) #\")
                   (let (ret)
-                    (pi::expect-char stream #\")
-                    (setf ret (pi::parse-signed-int stream))
-                    (pi::expect-char stream #\")
+                    (expect-char stream #\")
+                    (setf ret (parse-signed-int stream))
+                    (expect-char stream #\")
                     ret)
-                  (pi::parse-signed-int stream)))))
-          ((typep desc 'pi::message-descriptor)
-           (parse-json-impl desc stream ignore-unknown-fields-p nil))
-          ((typep desc 'pi::enum-descriptor)
-           (multiple-value-bind (name type-parsed)
-               (pi::parse-token-or-string stream)
+                  (parse-signed-int stream)))))
+          ((setf desc (find-message-descriptor type))
+           (with-recursion-depth-limit
+             (parse-json-impl desc stream ignore-unknown-fields-p nil)))
+          ((find-enum-descriptor type)
+           (let* ((string-p (eql (peek-char nil stream nil) #\"))
+                  (name (if string-p
+                            (parse-json-string stream)
+                            (parse-token stream '(#\-)))))
              ;; special handling for well known enum NullValue.
-             (when (eql type 'google:null-value)
+             (when (eql type 'cl-protobufs.google.protobuf:null-value)
                (if (string= name "null")
                    (return-from parse-value-from-json :null-value)
                    (protobuf-error
                     "~S is not a valid keyword for well-known enum NullValue" name)))
-             (let ((enum (if (eql type-parsed 'symbol)
-                             ;; If the parsed type is a symbol, then the enum was printed
-                             ;; as an integer. Otherwise, it is a string which names a
-                             ;; keyword.
-                             (find (parse-integer name) (pi::enum-descriptor-values desc)
-                                   :key #'pi::enum-value-descriptor-value)
-                             (find (pi::keywordify name)
-                                   (pi::enum-descriptor-values desc)
-                                   :key #'pi::enum-value-descriptor-name))))
-               (and enum (pi::enum-value-descriptor-name enum)))))
+             (if string-p
+                 ;; String names a keyword, custom json-name, or integer.
+                 (enum-json-to-keyword type name)
+                 ;; Unquoted token is an integer enum value.
+                 (let ((val (and name (parse-integer name :junk-allowed t))))
+                   (and val (enum-int-to-keyword type val))))))
           ;; In the case of maps, return a list of key-value pairs.
-          ((typep desc 'pi::map-descriptor)
-           (pi::expect-char stream #\{)
-           (loop with pairs = ()
-                 with key-type = (pi::proto-key-type desc)
-                 with val-type = (pi::proto-value-type desc)
-                 for pair = (cons nil nil)
-                 do (setf (car pair)
-                          (if (eql key-type 'string)
-                              (pi::parse-string stream)
-                              (parse-integer (pi::parse-string stream))))
-                    (pi::expect-char stream #\:)
-                    (setf (cdr pair) (parse-value-from-json val-type :stream stream))
-                    (push pair pairs)
-                    (if (eql (peek-char nil stream nil) #\,)
-                        (pi::expect-char stream #\,)
-                        (progn
-                          (pi::expect-char stream #\})
-                          (return pairs)))))
+          ((setf desc (find-map-descriptor type))
+           (expect-char stream #\{)
+           (if (eql (peek-char nil stream nil) #\})
+               (progn
+                 (expect-char stream #\})
+                 nil)
+               (loop with pairs = ()
+                     with key-type = (proto-key-type desc)
+                     with val-type = (proto-value-type desc)
+                     for raw-key = (parse-json-string stream)
+                     for key = (cond ((eql key-type 'string) raw-key)
+                                     ((eql key-type 'boolean)
+                                      (cond ((string= raw-key "true") t)
+                                            ((string= raw-key "false") nil)
+                                            (t (protobuf-error
+                                                "Invalid boolean map key ~S at position ~D"
+                                                raw-key (file-position stream)))))
+                                     (t
+                                      (parse-json-int-map-key raw-key key-type stream)))
+                     do (expect-char stream #\:)
+                        (multiple-value-bind (val err)
+                            (parse-value-from-json
+                             val-type
+                             :stream stream
+                             :ignore-unknown-fields-p ignore-unknown-fields-p)
+                          (when err
+                            (return-from parse-value-from-json (values nil t)))
+                          (push (cons key val) pairs))
+                        (if (eql (peek-char nil stream nil) #\,)
+                            (expect-char stream #\,)
+                            (progn
+                              (expect-char stream #\})
+                              (return (nreverse pairs)))))))
           (t (values nil t)))))
 
 (defun skip-json-value (stream)
   "Skip a single JSON value in STREAM. This can
 be either an array, object, or primitive."
-  (pi::skip-whitespace stream)
+  (skip-whitespace stream)
   (case (peek-char nil stream nil)
     ((#\{) (skip-json-object stream))
     ((#\[) (skip-json-array stream))
-    (t (pi::parse-token-or-string stream))))
+    ((#\") (parse-json-string stream))
+    (t
+     (unless (parse-token stream '(#\- #\+))
+       (protobuf-error "Unexpected JSON value at position ~D"
+                       (file-position stream))))))
 
 (defun skip-json-array (stream)
   "Skip a JSON array in STREAM."
-  (pi::expect-char stream #\[)
-  (loop do (skip-json-value stream)
-           (if (eql (peek-char nil stream nil) #\,)
-               (pi::expect-char stream #\,)
-               (return)))
-  (pi::skip-whitespace stream)
-  (pi::expect-char stream #\]))
+  (with-recursion-depth-limit
+    (expect-char stream #\[)
+    (unless (eql (peek-char nil stream nil) #\])
+      (loop do (skip-json-value stream)
+               (if (eql (peek-char nil stream nil) #\,)
+                   (expect-char stream #\,)
+                   (return))))
+    (skip-whitespace stream)
+    (expect-char stream #\])))
 
 (defun skip-json-object (stream)
   "Skip a JSON object in STREAM."
-  (pi::expect-char stream #\{)
-  (loop do (pi::parse-string stream)
-           (pi::expect-char stream #\:)
-           (skip-json-value stream)
-           (if (eql (peek-char nil stream nil) #\,)
-               (pi::expect-char stream #\,)
-               (return)))
-  (pi::skip-whitespace stream)
-  (pi::expect-char stream #\}))
-
-(defun find-field-descriptor-by-json-name (msg-desc name)
-  "Return the field-descriptor with json-name NAME in MSG-DESC."
-  (or (find name (proto-fields msg-desc) :key #'pi::proto-json-name :test #'string=)
-      (loop for oneof in (pi::proto-oneofs msg-desc)
-              thereis (find name (pi::oneof-descriptor-fields oneof)
-                            :key #'pi::proto-json-name
-                            :test #'string=))))
+  (with-recursion-depth-limit
+    (expect-char stream #\{)
+    (unless (eql (peek-char nil stream nil) #\})
+      (loop do (parse-json-string stream)
+               (expect-char stream #\:)
+               (skip-json-value stream)
+               (if (eql (peek-char nil stream nil) #\,)
+                   (expect-char stream #\,)
+                   (return))))
+    (skip-whitespace stream)
+    (expect-char stream #\})))
 
 ;; Special JSON mappings for well known types below
-
-(defun special-json-p (type)
-  "Check if the message TYPE has a special JSON mapping."
-  (member type '(google:any
-                 google:timestamp
-                 google:duration
-                 google:struct
-                 google:value
-                 google:field-mask
-                 google:list-value
-                 google:bool-value
-                 google:string-value
-                 google:bytes-value
-                 google:double-value
-                 google:float-value
-                 google:int32-value
-                 google:int64-value
-                 google:u-int32-value
-                 google:u-int64-value)))
 
 (defun wrapper-message->type (type)
   "For a well known wrapper type TYPE, return the type being wrapped."
   (ecase type
-    ((google:bool-value) 'boolean)
-    ((google:string-value) 'string)
-    ((google:bytes-value) 'byte-vector)
-    ((google:double-value) 'double-float)
-    ((google:float-value) 'float)
-    ((google:int32-value) 'int32)
-    ((google:int64-value) 'int64)
-    ((google:u-int32-value) 'uint32)
-    ((google:u-int64-value) 'uint64)))
+    ((cl-protobufs.google.protobuf:bool-value) 'boolean)
+    ((cl-protobufs.google.protobuf:string-value) 'string)
+    ((cl-protobufs.google.protobuf:bytes-value) 'byte-vector)
+    ((cl-protobufs.google.protobuf:double-value) 'double-float)
+    ((cl-protobufs.google.protobuf:float-value) 'float)
+    ((cl-protobufs.google.protobuf:int32-value) 'int32)
+    ((cl-protobufs.google.protobuf:int64-value) 'int64)
+    ((cl-protobufs.google.protobuf:u-int32-value) 'uint32)
+    ((cl-protobufs.google.protobuf:u-int64-value) 'uint64)))
 
 
 (defun print-special-json (object type stream indent camel-case-p numeric-enums-p)
@@ -452,30 +646,31 @@ to STREAM. INDENT, CAMEL-CASE-P, and NUMERIC-ENUMS-P are passed recursively to
 PRINT-JSON-IMPL for any types."
   (declare (type symbol type))
   (case type
-    ((google:any)
-     (let ((url (google:any.type-url object))
-           (packed-message (wkt:unpack-any object)))
-       (format stream "{")
-       (if indent
-           (format stream "~&~V,0T\"url\": \"~A\"" (+ indent 2) url)
-           (format stream "\"url\": \"~A\"" url))
+    ((cl-protobufs.google.protobuf:any)
+     (let ((url (cl-protobufs.google.protobuf:any.type-url object))
+           (packed-message (cl-protobufs.well-known-types:unpack-any object)))
+       (write-char #\{ stream)
+       (when indent
+         (write-newline-and-indent stream (+ indent 2)))
+       (write-string "\"url\": " stream)
+       (write-json-escaped-string url stream)
        (if (special-json-p (type-of packed-message))
            ;; special handling for nested special json mapping within an ANY.
            (progn
              (if indent
-                 (format stream ",~&~V,0T\"value\": " (+ indent 2))
+                 (format stream ",~%~V,0T\"value\": " (+ indent 2))
                  (format stream ",\"value\":"))
              (print-special-json packed-message (type-of packed-message) stream
                                  (and indent (+ indent 2)) camel-case-p numeric-enums-p)
              (if indent
-                 (format stream "~&~V,0T}" indent)
+                 (format stream "~%~V,0T}" indent)
                  (format stream "}")))
            (print-json-impl packed-message indent stream camel-case-p
                             numeric-enums-p t))))
-    ((google:timestamp)
-     (let* ((nsec (google:timestamp.nanos object))
+    ((cl-protobufs.google.protobuf:timestamp)
+     (let* ((nsec (cl-protobufs.google.protobuf:timestamp.nanos object))
             (timestamp (local-time:unix-to-timestamp
-                        (google:timestamp.seconds object)
+                        (cl-protobufs.google.protobuf:timestamp.seconds object)
                         :nsec nsec))
             (prefix '((:year 4) #\- (:month 2) #\- (:day 2) #\T
                       (:hour 2) #\: (:min 2) #\: (:sec 2)))
@@ -488,47 +683,58 @@ PRINT-JSON-IMPL for any types."
                             nil timestamp
                             :format format
                             :timezone local-time:+utc-zone+))))
-    ((google:duration)
-     (let ((seconds (google:duration.seconds object))
-           (nanos (google:duration.nanos object)))
-       (assert (eql (signum seconds) (signum nanos)))
+    ((cl-protobufs.google.protobuf:duration)
+     (let ((seconds (cl-protobufs.google.protobuf:duration.seconds object))
+           (nanos (cl-protobufs.google.protobuf:duration.nanos object)))
+       (unless (eql (signum seconds) (signum nanos))
+         (protobuf-error "Duration seconds ~D and nanos ~D must have the same sign."
+                         seconds nanos))
        (format stream "\"~D.~V,VDs\"" seconds 9 #\0 (abs nanos))))
-    ((google:field-mask)
-     (let ((paths (google:field-mask.paths object)))
-       (format stream "\"~{~a~^,~}\"" (mapcar (lambda (name)
-                                            (pi::camel-case-but-one name '(#\_)))
-                                              paths))))
-    ((google:struct)
-     (let ((field (pi::%find-field-descriptor (find-message-descriptor type) 'google::%fields)))
-       (print-map-to-json (google:fields object) (find-map-descriptor (proto-class field))
+    ((cl-protobufs.google.protobuf:field-mask)
+     (let ((paths (cl-protobufs.google.protobuf:field-mask.paths object)))
+       (write-json-escaped-string
+        (with-compact-output-to-string (s)
+          (loop for first-p = t then nil
+                for name in paths
+                do (unless first-p
+                     (write-char #\, s))
+                   (write-string (camel-case-but-one name '(#\_)) s)))
+        stream)))
+    ((cl-protobufs.google.protobuf:struct)
+     (let ((field (%find-field-descriptor (find-message-descriptor type)
+                                          'cl-protobufs.google.protobuf::%fields)))
+       (print-map-to-json (cl-protobufs.google.protobuf:fields object)
+                          (find-map-descriptor (proto-class field))
                           indent stream camel-case-p numeric-enums-p)))
-    ((google:list-value)
+    ((cl-protobufs.google.protobuf:list-value)
      (format stream "[")
      (loop for print-comma-p = nil then t
-           for value in (google:values object)
+           for value in (cl-protobufs.google.protobuf:values object)
            do (when print-comma-p (format stream ","))
-              (when indent (format stream "~&~V,0T" (+ 2 indent)))
-              (print-field-to-json value 'google:value (and indent (+ indent 2))
+              (when indent (format stream "~%~V,0T" (+ 2 indent)))
+              (print-field-to-json value 'cl-protobufs.google.protobuf:value
+                                   (and indent (+ indent 2))
                                    stream camel-case-p numeric-enums-p))
      (if indent
-         (format stream "~&~V,0T]" indent)
+         (format stream "~%~V,0T]" indent)
          (format stream "]")))
-    ((google:value)
-     (let* ((oneof-data (slot-value object 'google::%kind))
+    ((cl-protobufs.google.protobuf:value)
+     (let* ((oneof-data (slot-value object 'cl-protobufs.google.protobuf::%kind))
             ;; The wkt Value consists of a single oneof, so the first oneof in the
             ;; descriptor's list is the one we are looking for.
-            (oneof-desc (first (pi::proto-oneofs (find-message-descriptor type))))
-            (set-field (pi::oneof-set-field oneof-data)))
-       (assert set-field ()
-               "Message ~S must have a set 'kind' oneof as it has well-known-type 'Value'." object)
-       (let* ((field (aref (pi::oneof-descriptor-fields oneof-desc)
-                           (pi::oneof-set-field oneof-data)))
-              (value (pi::oneof-value oneof-data)))
+            (oneof-desc (first (proto-oneofs (find-message-descriptor type))))
+            (set-field (oneof-set-field oneof-data)))
+       (unless set-field
+         (protobuf-error
+          "Message ~S must have a set 'kind' oneof as it has well-known-type 'Value'." object))
+       (let* ((field (aref (oneof-descriptor-fields oneof-desc)
+                           (oneof-set-field oneof-data)))
+              (value (oneof-value oneof-data)))
          (print-field-to-json value (proto-class field)
                               indent stream camel-case-p numeric-enums-p))))
     ;; Otherwise, TYPE is a wrapper type.
     (t (if object
-           (print-scalar-to-json (google:value object)
+           (print-scalar-to-json (cl-protobufs.google.protobuf:value object)
                                  (wrapper-message->type type)
                                  stream)
            (format stream "null")))))
@@ -540,63 +746,69 @@ calls to PARSE-JSON-IMPL."
   ;; In all cases except the `Value` well-known-type, we return NIL. However, if TYPE is
   ;; GOOGLE:VALUE, then we return the wrapper enum that represents null as per the spec.
   (when (eql (peek-char nil stream nil) #\n)
-    (pi::expect-token-or-string stream "null")
+    (expect-token-or-string stream "null")
     (return-from parse-special-json
-      (and (eql type 'google:value)
-           (google:make-value :null-value :null-value))))
+      (and (eql type 'cl-protobufs.google.protobuf:value)
+           (cl-protobufs.google.protobuf:make-value :null-value :null-value))))
   (case type
-    ((google:any)
-     (pi::expect-char stream #\{)
-     (pi::expect-token-or-string stream "url")
-     (pi::expect-char stream #\:)
-     (let* ((type-url (pi::parse-string stream))
-            (type (wkt::resolve-type-url type-url)))
-       (pi::expect-char stream #\,)
+    ((cl-protobufs.google.protobuf:any)
+     (expect-char stream #\{)
+     (expect-json-string stream "url")
+     (expect-char stream #\:)
+     (let* ((type-url (parse-json-string stream))
+            (type (cl-protobufs.well-known-types::resolve-type-url type-url)))
+       (expect-char stream #\,)
        (if (not (special-json-p type))
            ;; Parse the remaining elements in the object into a new message, then pack that message.
-           (wkt:pack-any
-            (parse-json-impl (find-message-descriptor type :error-p t)
-                             stream ignore-unknown-fields-p t))
+           (cl-protobufs.well-known-types:pack-any
+            (with-recursion-depth-limit
+              (parse-json-impl (find-message-descriptor type :error-p t)
+                               stream ignore-unknown-fields-p t)))
            ;; If URL names a well-known-type, then the next element in the object has key "VALUE",
            ;; and the value is the special JSON format. Parse that and close the object.
            (let (ret)
-             (pi::expect-token-or-string stream "value")
-             (pi::expect-char stream #\:)
-             (setf ret (parse-special-json type stream ignore-unknown-fields-p))
-             (pi::expect-char stream #\})
-             (wkt:pack-any ret)))))
+             (expect-json-string stream "value")
+             (expect-char stream #\:)
+             (setf ret (with-recursion-depth-limit
+                         (parse-special-json type stream ignore-unknown-fields-p)))
+             (expect-char stream #\})
+             (cl-protobufs.well-known-types:pack-any ret)))))
 
-    ((google:timestamp)
-     (let* ((timestring (pi::parse-string stream))
+    ((cl-protobufs.google.protobuf:timestamp)
+     (let* ((timestring (parse-json-string stream))
             (timestamp (local-time:parse-rfc3339-timestring timestring)))
-       (google:make-timestamp
+       (cl-protobufs.google.protobuf:make-timestamp
         :seconds (local-time:timestamp-to-unix timestamp)
         :nanos (local-time:nsec-of timestamp))))
 
     ;; Durations can feasibly have 64-bit seconds place, so parsing a float/double is lossy.
-    ((google:duration)
-     (pi::expect-char stream #\")
-     (let ((seconds (pi::parse-signed-int stream)))
-       (ecase (peek-char nil stream nil)
+    ((cl-protobufs.google.protobuf:duration)
+     (expect-char stream #\")
+     (let ((seconds (parse-signed-int stream)))
+       (case (peek-char nil stream nil)
          ;; Duration has no decimal component.
          ((#\s)
-          (pi::expect-char stream #\s)
-          (pi::expect-char stream #\")
-          (google:make-duration :seconds seconds))
+          (expect-char stream #\s)
+          (expect-char stream #\")
+          (cl-protobufs.google.protobuf:make-duration :seconds seconds))
          ((#\.)
-          (pi::expect-char stream #\.)
+          (expect-char stream #\.)
           ;; Parse the decimal part of the string, and convert to nanoseconds.
-          (let ((remainder (pi::parse-token stream)))
-            (assert (eql (char remainder (1- (length remainder))) #\s)
-                    nil "Duration string ~S.~A does end with \"s\"" seconds remainder)
-            (pi::expect-char stream #\")
+          (let ((remainder (parse-token stream)))
+            (unless (and remainder
+                         (plusp (length remainder))
+                         (eql (char remainder (1- (length remainder))) #\s))
+              (protobuf-error
+               "Duration string ~S.~A does not end with \"s\" at position ~D"
+               seconds remainder (file-position stream)))
+            (expect-char stream #\")
             (let* ((decimals (subseq remainder 0 (1- (length remainder))))
                    ;; If there are more than 9 decimal points, trim to length 9.
                    (decimals (if (< 9 (length decimals))
                                  (subseq decimals 0 10)
                                  decimals))
                    (dec-length (length decimals)))
-              (google:make-duration
+              (cl-protobufs.google.protobuf:make-duration
                :seconds seconds
                ;; Nanoseconds are in the range 0 through 999,999,999. Pad the decimal string
                ;; with 0s to make the string have total length 9.
@@ -606,75 +818,90 @@ calls to PARSE-JSON-IMPL."
                          (parse-integer (concatenate 'string
                                                      decimals
                                                      (make-string (- 9 dec-length)
-                                                                  :initial-element #\0)))))))))))
+                                                                  :initial-element #\0))))))))
+         (otherwise
+          (protobuf-error "Invalid duration character ~S at position ~D"
+                          (peek-char nil stream nil) (file-position stream))))))
 
     ;; Field masks are in the form \"camelCasePath1,path2,path3\". We need to first split,
     ;; then convert to proto field name format (lowercase, separated by underscore).
-    ((google:field-mask)
-     (let ((camel-case-paths (pi::split-string (pi::parse-string stream)
+    ((cl-protobufs.google.protobuf:field-mask)
+     (let ((camel-case-paths (split-string (parse-json-string stream)
                                                        :separators '(#\,))))
-       (google:make-field-mask
-        :paths (mapcar (lambda (path) (nstring-downcase (pi::uncamel-case path #\_)))
+       (cl-protobufs.google.protobuf:make-field-mask
+        :paths (mapcar (lambda (path) (nstring-downcase (uncamel-case path #\_)))
                        camel-case-paths))))
 
-    ((google:struct)
-     (pi::expect-char stream #\{)
-     (loop with ret = (google:make-struct)
-           for key = (pi::parse-string stream)
-           do (pi::expect-char stream #\:)
-              (setf (google:struct.fields-gethash key ret)
-                    (parse-special-json 'google:value stream ignore-unknown-fields-p))
+    ((cl-protobufs.google.protobuf:struct)
+     (expect-char stream #\{)
+     (when (eql (peek-char nil stream nil) #\})
+       (expect-char stream #\})
+       (return-from parse-special-json (cl-protobufs.google.protobuf:make-struct)))
+     (loop with ret = (cl-protobufs.google.protobuf:make-struct)
+           for key = (parse-json-string stream)
+           do (expect-char stream #\:)
+              (setf (cl-protobufs.google.protobuf:struct.fields-gethash key ret)
+                    (parse-special-json 'cl-protobufs.google.protobuf:value
+                                        stream ignore-unknown-fields-p))
               (if (eql (peek-char nil stream nil) #\,)
-                  (pi::expect-char stream #\,)
+                  (expect-char stream #\,)
                   (progn
-                    (pi::expect-char stream #\})
+                    (expect-char stream #\})
                     (return ret)))))
 
-    ((google:list-value)
-     (pi::expect-char stream #\[)
-     (loop with ret = (google:make-list-value)
-           do (multiple-value-bind (data err)
-                  (parse-value-from-json 'google:value
-                                         :stream stream
-                                         :ignore-unknown-fields-p ignore-unknown-fields-p)
-                (if err
-                    (error "Error while parsing well known type VALUE from JSON format.")
-                    (push data (google:list-value.values ret))))
+    ((cl-protobufs.google.protobuf:list-value)
+     (expect-char stream #\[)
+     (when (eql (peek-char nil stream nil) #\])
+       (expect-char stream #\])
+       (return-from parse-special-json (cl-protobufs.google.protobuf:make-list-value)))
+     (loop with ret = (cl-protobufs.google.protobuf:make-list-value)
+           do (push (parse-special-json 'cl-protobufs.google.protobuf:value
+                                        stream ignore-unknown-fields-p)
+                    (cl-protobufs.google.protobuf:list-value.values ret))
               (if (eql (peek-char nil stream nil) #\,)
-                  (pi::expect-char stream #\,)
+                  (expect-char stream #\,)
                   (progn
-                    (pi::expect-char stream #\])
+                    (expect-char stream #\])
                     (return ret)))))
 
-    ((google:value)
+    ((cl-protobufs.google.protobuf:value)
      (case (peek-char nil stream nil)
-       ((#\{) (google:make-value
-               :struct-value (parse-special-json 'google:struct stream ignore-unknown-fields-p)))
-       ((#\[) (google:make-value
-               :list-value (parse-special-json 'google:list-value stream ignore-unknown-fields-p)))
-       ((#\") (google:make-value :string-value (pi::parse-string stream)))
+       ((#\{) (cl-protobufs.google.protobuf:make-value
+               :struct-value
+               (with-recursion-depth-limit
+                 (parse-special-json 'cl-protobufs.google.protobuf:struct
+                                     stream ignore-unknown-fields-p))))
+       ((#\[) (cl-protobufs.google.protobuf:make-value
+               :list-value
+               (with-recursion-depth-limit
+                 (parse-special-json 'cl-protobufs.google.protobuf:list-value
+                                     stream ignore-unknown-fields-p))))
+       ((#\") (cl-protobufs.google.protobuf:make-value :string-value (parse-json-string stream)))
        ((#\t)
-        (pi::expect-token-or-string stream "true")
-        (google:make-value :bool-value t))
+        (expect-token-or-string stream "true")
+        (cl-protobufs.google.protobuf:make-value :bool-value t))
        ((#\f)
-        (pi::expect-token-or-string stream "false")
-        (google:make-value :bool-value nil))
+        (expect-token-or-string stream "false")
+        (cl-protobufs.google.protobuf:make-value :bool-value nil))
        ;; Otherwise, the value has type double.
-       (t (google:make-value :number-value (pi::parse-double stream :append-d0 t)))))
+       (t (cl-protobufs.google.protobuf:make-value
+           :number-value (parse-double stream :append-d0 t)))))
 
     ;; Otherwise, the well known type is a wrapper type.
-    (t (let ((object (funcall (pi::get-constructor-name type)))
+    (t (let ((object (funcall (get-constructor-name type)))
              (value (parse-value-from-json (wrapper-message->type type) :stream stream)))
-         (setf (google:value object) value)
+         (setf (cl-protobufs.google.protobuf:value object) value)
          object))))
 
-(defun fmt (stream proto colon-p at-sign-p &optional width &rest other-args)
+(defun cl-protobufs.json:fmt (stream proto colon-p at-sign-p &optional width &rest other-args)
   "Format command for protobufs
    ~/cl-protobufs.json:fmt/ emits a non-pretty-printed protobuf of PROTO to STREAM.
    ~@/cl-protobufs.json:fmt/ emits a pretty-printed protobuf of PROTO to STREAM.
    COLON-P and AT-SIGN-P are the usual for format directives.
    WIDTH and OTHER-ARGS are ignored."
   (declare (ignore width))
-  (cond (other-args (error "FORMAT directive ~~/cl-protobufs.json:fmt/ takes only one argument."))
-        (colon-p (error "FORMAT directive ~~/cl-protobufs.json:fmt/ does not take colons."))
+  (cond (other-args (protobuf-error
+                     "FORMAT directive ~~/cl-protobufs.json:fmt/ takes only one argument."))
+        (colon-p (protobuf-error
+                  "FORMAT directive ~~/cl-protobufs.json:fmt/ does not take colons."))
         (t (print-json proto :stream stream :pretty-print-p at-sign-p))))

@@ -6,6 +6,30 @@
 
 (in-package #:cl-protobufs.implementation)
 
+(defun escape-string (string)
+  "Escape non-ASCII characters to ASCII octal sequences in STRING, while keeping
+printable ASCII characters as-is."
+  (with-output-to-string (s)
+    (loop for ch across string
+          do (cond ((char= ch #\\) (write-string "\\\\" s))
+                   ((char= ch #\") (write-string "\\\"" s))
+                   ((char= ch #\tab) (write-string "\\t" s))
+                   ((char= ch #\newline) (write-string "\\n" s))
+                   ((char= ch #\return) (write-string "\\r" s))
+                   ((char= ch #\page) (write-string "\\f" s))
+                   ((char= ch #\backspace) (write-string "\\b" s))
+                   ((char= ch #\bell) (write-string "\\a" s))
+                   ((char= ch #\esc) (write-string "\\e" s))
+                   ((char= ch #\null) (write-string "\\0" s))
+                   ((and *escape-non-ascii* (> (char-code ch) 127))
+                    (let ((octets (string-to-utf8-octets (string ch))))
+                      (loop for octet across octets
+                            do (format s "\\~3,'0o" octet))))
+                   ((or (< (char-code ch) 32) (= (char-code ch) 127))
+                    ;; Escape ASCII control/non-printable characters using octal
+                    (format s "\\~3,'0o" (char-code ch)))
+                   (t (write-char ch s))))))
+
 ;;; This file implements the protobuf Text Format parser and printer.
 ;;; The exported symbols are parse-text-format and print-text-format.
 
@@ -26,18 +50,19 @@ Parameters:
     Default is nil (print all).
   PRINT-LEVEL: Limit the recursion depth in nested messages.
     Default is nil (unlimited)."
-  (let* ((type (type-of object))
+  (let* ((*print-circle* nil)
+         (type (type-of object))
          (message (find-message-descriptor type :error-p t))
          (print-level (1- (or print-level most-positive-fixnum)))
          (print-length (or print-length most-positive-fixnum)))
     (dolist (field (proto-fields message))
-      (when (if (eq (slot-value field 'kind) :extends)
-                (has-extension object (slot-value field 'external-field-name))
-                (has-field object (slot-value field 'external-field-name)))
+      (when (if (eq (proto-kind field) :extends)
+                (has-extension object (proto-external-field-name field))
+                (has-field object (proto-external-field-name field)))
         (let* ((value
-                (if (eq (slot-value field 'kind) :extends)
-                    (get-extension object (slot-value field 'external-field-name))
-                    (proto-slot-value object (slot-value field 'external-field-name)))))
+                (if (eq (proto-kind field) :extends)
+                    (get-extension object (proto-external-field-name field))
+                    (proto-slot-value object (proto-external-field-name field)))))
           (flet ((print-value (v)
                    (%print-field v
                                 (proto-class field)
@@ -57,7 +82,9 @@ Parameters:
                :do (print-value element)
                :finally
                (when (>= i print-length)
-                 (princ "..." stream))))
+                 (if pretty-print-p
+                     (format stream "~V,0T...~%" indent)
+                     (princ "..." stream)))))
              ((arrayp value)
               (loop
                :for element :across value
@@ -65,7 +92,9 @@ Parameters:
                :do (print-value element)
                :finally
                (when (>= i print-length)
-                 (princ "..." stream))))
+                 (if pretty-print-p
+                     (format stream "~V,0T...~%" indent)
+                     (princ "..." stream)))))
              (t
               (error 'unknown-repeated
                      :format-control
@@ -100,7 +129,7 @@ Parameters:
   PRINT-LENGTH: Limit the number of elements in a repeated field to print.
   PRINT-LEVEL: Limit the recursion depth in nested messages."
 ;; If VALUE is NIL and the type is not boolean, there is nothing to do.
-  (unless (or value (eq type 'boolean) (eq type 'symbol))
+  (unless (or value (eq type 'boolean))
     (return-from %print-field nil))
   (let (desc)
     (cond
@@ -120,7 +149,7 @@ Parameters:
                                       :print-level print-level)
              (print-message-brace nil name pretty-print-p indent stream))
        (pretty-print-p
-          (format stream "~&~V,0T~A: {...}~%" indent name))
+          (format stream "~V,0T~A: {...}~%" indent name))
        (t
           (format stream "~A: {...} " name))))
       ((typep desc 'enum-descriptor)
@@ -129,9 +158,11 @@ Parameters:
        (loop for k being the hash-keys of value using (hash-value v)
              for i from 0 below print-length
              do (if pretty-print-p
-                    (format stream "~&~V,0T~A { " indent name)
+                    (format stream "~V,0T~A { " indent name)
                     (format stream "~A { " name))
                 (print-scalar k (proto-key-type desc) "key" stream nil)
+                (when pretty-print-p
+                  (format stream "~%"))
                 (%print-field v (proto-value-type desc) "value"
                               (+ indent 2)
                               stream
@@ -163,28 +194,22 @@ Parameters:
             the end.
           - If indent is nil, then do not indent and
             do not write a newline."
-  (when (or val (eq type 'boolean) (eq type 'symbol))
+  (when (or val (eq type 'boolean))
     (when indent
-      (format stream "~&~V,0T" indent))
+      (format stream "~V,0T" indent))
     (when name
       (format stream "~A: " name))
     (ecase type
       ((int32 uint32 int64 uint64 sint32 sint64 fixed32 sfixed32 fixed64 sfixed64)
        (format stream "~D" val))
       ((string)
-       ;; TODO(cgay): This should be the inverse of parse-string.
-       (format stream "\"~A\"" val))
+       (format stream "\"~A\"" (escape-string val)))
       ((byte-vector)
        (format stream "~S" val))
       ((boolean)
        (format stream "~A" (if val "true" "false")))
       ((float double-float)
-       (print-double-or-float val stream))
-      ;; A few of our homegrown types
-      ((symbol)
-       (format stream "\"~A\"" (lisp-symbol-string val)))
-      ((date time datetime timestamp)
-       (format stream "~D" val)))
+       (print-double-or-float val stream)))
     (if indent
         (format stream "~%")
         (format stream " "))))
@@ -222,7 +247,7 @@ Parameters:
             do not write a newline."
   (when val
     (when indent
-      (format stream "~&~V,0T" indent))
+      (format stream "~V,0T" indent))
     (when name
       (format stream "~A: " name))
     (let* ((e (find (keywordify val)
@@ -246,10 +271,10 @@ Parameters:
   STREAM: The stream to print to."
   (if opening-p
       (if pretty-print-p
-          (format stream "~&~V,0T~A {~%" indent name)
+          (format stream "~V,0T~A {~%" indent name)
           (format stream "~A { " name))
       (if pretty-print-p
-          (format stream "~&~V,0T}~%" indent)
+          (format stream "~V,0T}~%" indent)
           (format stream "} "))))
 
 ;;; Parse objects that were serialized using the text format
@@ -259,19 +284,15 @@ Parameters:
   (declare (type symbol type)
            (type stream stream))
   (let ((message (find-message-descriptor type :error-p t)))
-    (parse-text-format-impl message :stream stream)))
-
-;;; TODO(cgay): replace all assertions here with something that signals a
-;;; subtype of protobuf-error and shows current stream position.
+    (with-top-level-recursion-limit
+      (parse-text-format-impl message :stream stream))))
 
 (defun parse-text-format-impl
     (msg-desc &key (stream *standard-input*))
   "Parse a protobuf message with descriptor MSG-DESC from STREAM. This method
 returns the parsed object."
   (declare (type message-descriptor msg-desc))
-  (let ((object (funcall (get-constructor-name
-                          (or (proto-alias-for msg-desc)
-                              (proto-class msg-desc)))))
+  (let ((object (funcall (get-constructor-name (proto-class msg-desc))))
         ;; Repeated slot names, tracks which slots need to be nreversed.
         (rslots ()))
     (loop
@@ -297,7 +318,7 @@ returns the parsed object."
                  (format nil "Unknown field ~S, while parsing message of type ~A"
                          name  msg-desc)
                  (format nil "Unable to find next field for message of type ~A" msg-desc)))
-            (multiple-value-bind (val error-p)
+            (multiple-value-bind (val error-p list-p)
                 (parse-field type :stream stream :repeated-p repeated-p)
               (cond
                 (error-p
@@ -306,18 +327,15 @@ returns the parsed object."
                  ;; If slot is NIL, then this field doesn't exist in the message
                  ;; so we skip it.
                  (when slot
-                   (pushnew slot rslots)
-                   ;; Brief note on val: VAL should be a list.
-                   ;; In the case of repeated symbol slot, we may have
-                   ;; symbol: nil
-                   ;; in which case we want the symbol nil, which happens to
-                   ;; also be a list...  since for a repeated field foo
-                   ;; foo:  # no value defined for foo
-                   ;; is invalid, we aren't going to have collisions.
-                   (if (and (listp val) val)
-                       (dolist (el val)
-                         (push el (proto-slot-value object slot)))
-                       (push val (proto-slot-value object slot)))))
+                   (let ((elements (if list-p val (list val))))
+                     (if (eq (proto-container field) :vector)
+                         (let ((vec (proto-slot-value object slot)))
+                           (dolist (el elements)
+                             (vector-push-extend el vec)))
+                         (progn
+                           (pushnew slot rslots)
+                           (dolist (el elements)
+                             (push el (proto-slot-value object slot))))))))
                 ((eq (proto-kind field) :map)
                  (dolist (pair val)
                    (setf (gethash (car pair) (proto-slot-value object slot))
@@ -330,7 +348,8 @@ returns the parsed object."
   "Parse data of type TYPE from STREAM. This function returns
 the object parsed. We need to know if hte field is REPEATED-P.
 If the parsing fails, the function will
-return T as a second value."
+return T as a second value. A bracketed list of repeated values is
+returned as a list with T as a third value."
   (let ((desc (or (find-message-descriptor type)
                   (find-enum-descriptor type)
                   (find-map-descriptor type))))
@@ -338,7 +357,8 @@ return T as a second value."
              (skip-whitespace-comments-and-chars stream)
              (let ((start-char (expect-char stream '(#\{ #\<))))
                (prog1
-                   (parse-text-format-impl (find-message-descriptor type) :stream stream)
+                   (with-recursion-depth-limit
+                     (parse-text-format-impl (find-message-descriptor type) :stream stream))
                  (skip-whitespace-comments-and-chars stream)
                  (expect-matching-end stream start-char))))
            (parse-scalar ()
@@ -346,7 +366,6 @@ return T as a second value."
                ((float) (parse-float stream))
                ((double-float) (parse-double stream))
                ((string) (parse-string stream))
-               ((symbol) (make-lisp-symbol (parse-string stream) t))
                ((boolean) (let ((token (parse-token stream)))
                             (cond ((string= token "true") t)
                                   ((string= token "false") nil)
@@ -363,13 +382,14 @@ return T as a second value."
                       (eq (peek-char nil stream nil) #\[))
                  (progn
                    (read-char stream)
-                   (skip-whitespace-comments-and-chars stream :chars #\,)
+                   (skip-whitespace-comments-and-chars stream :chars '(#\,))
                    (let ((element-list (loop until (eq (peek-char nil stream nil) #\])
                                              collect (funcall parse-function)
                                              do
-                                          (skip-whitespace-comments-and-chars stream :chars #\,))))
+                                          (skip-whitespace-comments-and-chars
+                                           stream :chars '(#\,)))))
                      (read-char stream)
-                     element-list))
+                     (values element-list nil t)))
                  (funcall parse-function))))
 
       (cond ((scalarp type)
@@ -388,10 +408,14 @@ return T as a second value."
                (flet ((parse-map-entry (key-type val-type stream)
                         (let (key val)
                           (expect-char stream #\{)
-                          (assert (string= "key" (parse-token stream)))
+                          (unless (string= "key" (parse-token stream))
+                            (report-error-with-line
+                             stream "Map entry must start with 'key'"))
                           (setf key (parse-field key-type :stream stream))
                           (skip-whitespace-comments-and-chars stream)
-                          (assert (string= "value" (parse-token stream)))
+                          (unless (string= "value" (parse-token stream))
+                            (report-error-with-line
+                             stream "Map entry must have 'value' field"))
                           (setf val (parse-field val-type :stream stream))
                           (skip-whitespace-comments-and-chars stream)
                           (expect-char stream #\})
@@ -424,8 +448,10 @@ return T as a second value."
    COLON-P and AT-SIGN-P are the usual for format directives.
    WIDTH and OTHER-ARGS  is ignored."
   (declare (ignore width))
-  (cond (other-args (error "FORMAT directive ~~/cl-protobufs:fmt/ takes only one argument."))
-        (colon-p (error "FORMAT directive ~~/cl-protobufs:fmt/ does not take colons."))
+  (cond (other-args (protobuf-error
+                     "FORMAT directive ~~/cl-protobufs:fmt/ takes only one argument."))
+        (colon-p (protobuf-error
+                  "FORMAT directive ~~/cl-protobufs:fmt/ does not take colons."))
         (t (print-text-format proto
                               :stream stream
                               :pretty-print-p at-sign-p

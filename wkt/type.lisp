@@ -22,8 +22,8 @@
     :syntax :proto3
 
     :package "google.protobuf"
-    :import '("any.proto"
-    "source_context.proto"))
+    :import '("google/protobuf/any.proto"
+    "google/protobuf/source_context.proto"))
 )
 
 
@@ -32,7 +32,8 @@
 (pi:define-enum syntax
     ()
   (:syntax-proto2 :index 0)
-  (:syntax-proto3 :index 1))
+  (:syntax-proto3 :index 1)
+  (:syntax-editions :index 2))
 
 ;;; Top-Level messages
 
@@ -50,7 +51,9 @@
   (source-context
    :index 5 :type cl-protobufs.google.protobuf::source-context :kind :message :label (:optional) :field-presence :explicit :json-name "sourceContext")
   (syntax
-   :index 6 :type syntax :kind :enum :label (:optional) :field-presence :implicit :json-name "syntax" :default :syntax-proto2))
+   :index 6 :type syntax :kind :enum :label (:optional) :field-presence :implicit :json-name "syntax" :default :syntax-proto2)
+  (edition
+   :index 7 :type cl:string :kind :scalar :label (:optional) :field-presence :implicit :json-name "edition"))
 
 (pi:define-message field
     ()
@@ -118,7 +121,9 @@
   (source-context
    :index 4 :type cl-protobufs.google.protobuf::source-context :kind :message :label (:optional) :field-presence :explicit :json-name "sourceContext")
   (syntax
-   :index 5 :type syntax :kind :enum :label (:optional) :field-presence :implicit :json-name "syntax" :default :syntax-proto2))
+   :index 5 :type syntax :kind :enum :label (:optional) :field-presence :implicit :json-name "syntax" :default :syntax-proto2)
+  (edition
+   :index 6 :type cl:string :kind :scalar :label (:optional) :field-presence :implicit :json-name "edition"))
 
 (pi:define-message enum-value
     ()
@@ -142,18 +147,26 @@
 (pi:add-file-descriptor #P"type.proto" 'type)
 )
 
-(cl:export '(cardinality
+(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+  (cl:export '(type)))
+
+(pi:export-file-symbols '(cardinality
 default-value
+edition
 enum
 enum-value
 enumvalue
 field
 field.cardinality
 field.cardinality-int-to-keyword
+field.cardinality-json-to-keyword
 field.cardinality-keyword-to-int
+field.cardinality-keyword-to-json
 field.kind
 field.kind-int-to-keyword
+field.kind-json-to-keyword
 field.kind-keyword-to-int
+field.kind-keyword-to-json
 fields
 json-name
 kind
@@ -167,7 +180,9 @@ packed
 source-context
 syntax
 syntax-int-to-keyword
+syntax-json-to-keyword
 syntax-keyword-to-int
+syntax-keyword-to-json
 type
 type-url
 value))

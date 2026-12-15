@@ -39,6 +39,9 @@
 (pi:add-file-descriptor #P"duration.proto" 'duration)
 )
 
-(cl:export '(duration
+(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+  (cl:export '(duration)))
+
+(pi:export-file-symbols '(duration
 nanos
 seconds))

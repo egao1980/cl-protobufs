@@ -23,13 +23,40 @@
 )
 
 
+;;; Top-Level enums
+
+(pi:define-enum edition
+    ()
+  (:edition-unknown :index 0)
+  (:edition-legacy :index 900)
+  (:edition-proto2 :index 998)
+  (:edition-proto3 :index 999)
+  (:edition-2023 :index 1000)
+  (:edition-2024 :index 1001)
+  (:edition-2026 :index 1002)
+  (:edition-unstable :index 9999)
+  (:edition-1-test-only :index 1)
+  (:edition-2-test-only :index 2)
+  (:edition-99997-test-only :index 99997)
+  (:edition-99998-test-only :index 99998)
+  (:edition-99999-test-only :index 99999)
+  (:edition-max :index 2147483647))
+
+(pi:define-enum symbol-visibility
+    ()
+  (:visibility-unset :index 0)
+  (:visibility-local :index 1)
+  (:visibility-export :index 2))
+
 ;;; Top-Level messages
 
 (pi:define-message file-descriptor-set
     ()
   ;; Fields
   (file
-   :index 1 :type file-descriptor-proto :kind :message :label (:repeated :list) :field-presence :implicit :json-name "file"))
+   :index 1 :type file-descriptor-proto :kind :message :label (:repeated :list) :field-presence :implicit :json-name "file")
+  ;; Extension ranges
+  (pi:define-extension 536000000 536000000))
 
 (pi:define-message file-descriptor-proto
     ()
@@ -44,6 +71,8 @@
    :index 10 :type cl-protobufs:int32 :kind :scalar :label (:repeated :list) :field-presence :implicit :json-name "publicDependency")
   (weak-dependency
    :index 11 :type cl-protobufs:int32 :kind :scalar :label (:repeated :list) :field-presence :implicit :json-name "weakDependency")
+  (option-dependency
+   :index 15 :type cl:string :kind :scalar :label (:repeated :list) :field-presence :implicit :json-name "optionDependency")
   (message-type
    :index 4 :type descriptor-proto :kind :message :label (:repeated :list) :field-presence :implicit :json-name "messageType")
   (enum-type
@@ -57,7 +86,9 @@
   (source-code-info
    :index 9 :type source-code-info :kind :message :label (:optional) :field-presence :explicit :json-name "sourceCodeInfo")
   (syntax
-   :index 12 :type cl:string :kind :scalar :label (:optional) :field-presence :explicit :json-name "syntax"))
+   :index 12 :type cl:string :kind :scalar :label (:optional) :field-presence :explicit :json-name "syntax")
+  (edition
+   :index 14 :type edition :kind :enum :label (:optional) :field-presence :explicit :json-name "edition" :default :edition-unknown))
 
 (pi:define-message descriptor-proto
     ()
@@ -100,14 +131,44 @@
   (reserved-range
    :index 9 :type descriptor-proto.reserved-range :kind :message :label (:repeated :list) :field-presence :implicit :json-name "reservedRange")
   (reserved-name
-   :index 10 :type cl:string :kind :scalar :label (:repeated :list) :field-presence :implicit :json-name "reservedName"))
+   :index 10 :type cl:string :kind :scalar :label (:repeated :list) :field-presence :implicit :json-name "reservedName")
+  (visibility
+   :index 11 :type symbol-visibility :kind :enum :label (:optional) :field-presence :explicit :json-name "visibility" :default :visibility-unset))
 
 (pi:define-message extension-range-options
     ()
+  ;; Nested enums
+
+  (pi:define-enum extension-range-options.verification-state
+      ()
+    (:declaration :index 0)
+    (:unverified :index 1))
+  ;; Nested messages
+
+  (pi:define-message extension-range-options.declaration
+      ()
+    ;; Fields
+    (number
+     :index 1 :type cl-protobufs:int32 :kind :scalar :label (:optional) :field-presence :explicit :json-name "number")
+    (full-name
+     :index 2 :type cl:string :kind :scalar :label (:optional) :field-presence :explicit :json-name "fullName")
+    (type
+     :index 3 :type cl:string :kind :scalar :label (:optional) :field-presence :explicit :json-name "type")
+    (reserved
+     :index 5 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "reserved")
+    (repeated
+     :index 6 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "repeated"))
   ;; Fields
   (uninterpreted-option
    :index 999 :type uninterpreted-option :kind :message :label (:repeated :list) :field-presence :implicit :json-name "uninterpretedOption")
+  (declaration
+   :index 2 :type extension-range-options.declaration :kind :message :label (:repeated :list) :field-presence :implicit :json-name "declaration")
+  (features
+   :index 50 :type feature-set :kind :message :label (:optional) :field-presence :explicit :json-name "features")
+  (verification
+   :index 3 :type extension-range-options.verification-state :kind :enum :label (:optional) :field-presence :explicit :json-name "verification" :default :unverified)
   ;; Extension ranges
+  (pi:define-extension 990 998)
   (pi:define-extension 1000 536870911))
 
 (pi:define-message field-descriptor-proto
@@ -138,8 +199,8 @@
   (pi:define-enum field-descriptor-proto.label
       ()
     (:label-optional :index 1)
-    (:label-required :index 2)
-    (:label-repeated :index 3))
+    (:label-repeated :index 3)
+    (:label-required :index 2))
   ;; Fields
   (name
    :index 1 :type cl:string :kind :scalar :label (:optional) :field-presence :explicit :json-name "name")
@@ -193,7 +254,9 @@
   (reserved-range
    :index 4 :type enum-descriptor-proto.enum-reserved-range :kind :message :label (:repeated :list) :field-presence :implicit :json-name "reservedRange")
   (reserved-name
-   :index 5 :type cl:string :kind :scalar :label (:repeated :list) :field-presence :implicit :json-name "reservedName"))
+   :index 5 :type cl:string :kind :scalar :label (:repeated :list) :field-presence :implicit :json-name "reservedName")
+  (visibility
+   :index 6 :type symbol-visibility :kind :enum :label (:optional) :field-presence :explicit :json-name "visibility" :default :visibility-unset))
 
 (pi:define-message enum-value-descriptor-proto
     ()
@@ -261,8 +324,6 @@
    :index 17 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "javaGenericServices" :default cl:nil)
   (py-generic-services
    :index 18 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "pyGenericServices" :default cl:nil)
-  (php-generic-services
-   :index 42 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "phpGenericServices" :default cl:nil)
   (deprecated
    :index 23 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "deprecated" :default cl:nil)
   (cc-enable-arenas
@@ -281,9 +342,12 @@
    :index 44 :type cl:string :kind :scalar :label (:optional) :field-presence :explicit :json-name "phpMetadataNamespace")
   (ruby-package
    :index 45 :type cl:string :kind :scalar :label (:optional) :field-presence :explicit :json-name "rubyPackage")
+  (features
+   :index 50 :type feature-set :kind :message :label (:optional) :field-presence :explicit :json-name "features")
   (uninterpreted-option
    :index 999 :type uninterpreted-option :kind :message :label (:repeated :list) :field-presence :implicit :json-name "uninterpretedOption")
   ;; Extension ranges
+  (pi:define-extension 990 998)
   (pi:define-extension 1000 536870911))
 
 (pi:define-message message-options
@@ -297,9 +361,14 @@
    :index 3 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "deprecated" :default cl:nil)
   (map-entry
    :index 7 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "mapEntry")
+  (deprecated-legacy-json-field-conflicts
+   :index 11 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "deprecatedLegacyJsonFieldConflicts")
+  (features
+   :index 12 :type feature-set :kind :message :label (:optional) :field-presence :explicit :json-name "features")
   (uninterpreted-option
    :index 999 :type uninterpreted-option :kind :message :label (:repeated :list) :field-presence :implicit :json-name "uninterpretedOption")
   ;; Extension ranges
+  (pi:define-extension 990 998)
   (pi:define-extension 1000 536870911))
 
 (pi:define-message field-options
@@ -317,6 +386,48 @@
     (:js-normal :index 0)
     (:js-string :index 1)
     (:js-number :index 2))
+
+  (pi:define-enum field-options.option-retention
+      ()
+    (:retention-unknown :index 0)
+    (:retention-runtime :index 1)
+    (:retention-source :index 2))
+
+  (pi:define-enum field-options.option-target-type
+      ()
+    (:target-type-unknown :index 0)
+    (:target-type-file :index 1)
+    (:target-type-extension-range :index 2)
+    (:target-type-message :index 3)
+    (:target-type-field :index 4)
+    (:target-type-oneof :index 5)
+    (:target-type-enum :index 6)
+    (:target-type-enum-entry :index 7)
+    (:target-type-service :index 8)
+    (:target-type-method :index 9))
+  ;; Nested messages
+
+  (pi:define-message field-options.edition-default
+      ()
+    ;; Fields
+    (edition
+     :index 3 :type edition :kind :enum :label (:optional) :field-presence :explicit :json-name "edition" :default :edition-unknown)
+    (value
+     :index 2 :type cl:string :kind :scalar :label (:optional) :field-presence :explicit :json-name "value"))
+
+  (pi:define-message field-options.feature-support
+      ()
+    ;; Fields
+    (edition-introduced
+     :index 1 :type edition :kind :enum :label (:optional) :field-presence :explicit :json-name "editionIntroduced" :default :edition-unknown)
+    (edition-deprecated
+     :index 2 :type edition :kind :enum :label (:optional) :field-presence :explicit :json-name "editionDeprecated" :default :edition-unknown)
+    (deprecation-warning
+     :index 3 :type cl:string :kind :scalar :label (:optional) :field-presence :explicit :json-name "deprecationWarning")
+    (edition-removed
+     :index 4 :type edition :kind :enum :label (:optional) :field-presence :explicit :json-name "editionRemoved" :default :edition-unknown)
+    (removal-error
+     :index 5 :type cl:string :kind :scalar :label (:optional) :field-presence :explicit :json-name "removalError"))
   ;; Fields
   (ctype
    :index 1 :type field-options.c-type :kind :enum :label (:optional) :field-presence :explicit :json-name "ctype" :default :string)
@@ -326,21 +437,39 @@
    :index 6 :type field-options.js-type :kind :enum :label (:optional) :field-presence :explicit :json-name "jstype" :default :js-normal)
   (lazy
    :index 5 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "lazy" :default cl:nil)
+  (unverified-lazy
+   :index 15 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "unverifiedLazy" :default cl:nil)
   (deprecated
    :index 3 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "deprecated" :default cl:nil)
   (weak
    :index 10 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "weak" :default cl:nil)
+  (debug-redact
+   :index 16 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "debugRedact" :default cl:nil)
+  (retention
+   :index 17 :type field-options.option-retention :kind :enum :label (:optional) :field-presence :explicit :json-name "retention" :default :retention-unknown)
+  (targets
+   :index 19 :type field-options.option-target-type :kind :enum :label (:repeated :list) :field-presence :implicit :json-name "targets")
+  (edition-defaults
+   :index 20 :type field-options.edition-default :kind :message :label (:repeated :list) :field-presence :implicit :json-name "editionDefaults")
+  (features
+   :index 21 :type feature-set :kind :message :label (:optional) :field-presence :explicit :json-name "features")
+  (feature-support
+   :index 22 :type field-options.feature-support :kind :message :label (:optional) :field-presence :explicit :json-name "featureSupport")
   (uninterpreted-option
    :index 999 :type uninterpreted-option :kind :message :label (:repeated :list) :field-presence :implicit :json-name "uninterpretedOption")
   ;; Extension ranges
+  (pi:define-extension 990 998)
   (pi:define-extension 1000 536870911))
 
 (pi:define-message oneof-options
     ()
   ;; Fields
+  (features
+   :index 1 :type feature-set :kind :message :label (:optional) :field-presence :explicit :json-name "features")
   (uninterpreted-option
    :index 999 :type uninterpreted-option :kind :message :label (:repeated :list) :field-presence :implicit :json-name "uninterpretedOption")
   ;; Extension ranges
+  (pi:define-extension 990 998)
   (pi:define-extension 1000 536870911))
 
 (pi:define-message enum-options
@@ -350,9 +479,14 @@
    :index 2 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "allowAlias")
   (deprecated
    :index 3 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "deprecated" :default cl:nil)
+  (deprecated-legacy-json-field-conflicts
+   :index 6 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "deprecatedLegacyJsonFieldConflicts")
+  (features
+   :index 7 :type feature-set :kind :message :label (:optional) :field-presence :explicit :json-name "features")
   (uninterpreted-option
    :index 999 :type uninterpreted-option :kind :message :label (:repeated :list) :field-presence :implicit :json-name "uninterpretedOption")
   ;; Extension ranges
+  (pi:define-extension 990 998)
   (pi:define-extension 1000 536870911))
 
 (pi:define-message enum-value-options
@@ -360,19 +494,29 @@
   ;; Fields
   (deprecated
    :index 1 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "deprecated" :default cl:nil)
+  (features
+   :index 2 :type feature-set :kind :message :label (:optional) :field-presence :explicit :json-name "features")
+  (debug-redact
+   :index 3 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "debugRedact" :default cl:nil)
+  (feature-support
+   :index 4 :type field-options.feature-support :kind :message :label (:optional) :field-presence :explicit :json-name "featureSupport")
   (uninterpreted-option
    :index 999 :type uninterpreted-option :kind :message :label (:repeated :list) :field-presence :implicit :json-name "uninterpretedOption")
   ;; Extension ranges
+  (pi:define-extension 990 998)
   (pi:define-extension 1000 536870911))
 
 (pi:define-message service-options
     ()
   ;; Fields
+  (features
+   :index 34 :type feature-set :kind :message :label (:optional) :field-presence :explicit :json-name "features")
   (deprecated
    :index 33 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "deprecated" :default cl:nil)
   (uninterpreted-option
    :index 999 :type uninterpreted-option :kind :message :label (:repeated :list) :field-presence :implicit :json-name "uninterpretedOption")
   ;; Extension ranges
+  (pi:define-extension 990 998)
   (pi:define-extension 1000 536870911))
 
 (pi:define-message method-options
@@ -389,9 +533,12 @@
    :index 33 :type cl:boolean :kind :scalar :label (:optional) :field-presence :explicit :json-name "deprecated" :default cl:nil)
   (idempotency-level
    :index 34 :type method-options.idempotency-level :kind :enum :label (:optional) :field-presence :explicit :json-name "idempotencyLevel" :default :idempotency-unknown)
+  (features
+   :index 35 :type feature-set :kind :message :label (:optional) :field-presence :explicit :json-name "features")
   (uninterpreted-option
    :index 999 :type uninterpreted-option :kind :message :label (:repeated :list) :field-presence :implicit :json-name "uninterpretedOption")
   ;; Extension ranges
+  (pi:define-extension 990 998)
   (pi:define-extension 1000 536870911))
 
 (pi:define-message uninterpreted-option
@@ -421,6 +568,121 @@
   (aggregate-value
    :index 8 :type cl:string :kind :scalar :label (:optional) :field-presence :explicit :json-name "aggregateValue"))
 
+(pi:define-message feature-set
+    ()
+  ;; Nested enums
+
+  (pi:define-enum feature-set.field-presence
+      ()
+    (:field-presence-unknown :index 0)
+    (:explicit :index 1)
+    (:implicit :index 2)
+    (:legacy-required :index 3))
+
+  (pi:define-enum feature-set.enum-type
+      ()
+    (:enum-type-unknown :index 0)
+    (:open :index 1)
+    (:closed :index 2))
+
+  (pi:define-enum feature-set.repeated-field-encoding
+      ()
+    (:repeated-field-encoding-unknown :index 0)
+    (:packed :index 1)
+    (:expanded :index 2))
+
+  (pi:define-enum feature-set.utf8-validation
+      ()
+    (:utf8-validation-unknown :index 0)
+    (:verify :index 2)
+    (:none :index 3))
+
+  (pi:define-enum feature-set.message-encoding
+      ()
+    (:message-encoding-unknown :index 0)
+    (:length-prefixed :index 1)
+    (:delimited :index 2))
+
+  (pi:define-enum feature-set.json-format
+      ()
+    (:json-format-unknown :index 0)
+    (:allow :index 1)
+    (:legacy-best-effort :index 2))
+
+  (pi:define-enum feature-set.enforce-naming-style
+      ()
+    (:enforce-naming-style-unknown :index 0)
+    (:style2024 :index 1)
+    (:style-legacy :index 2)
+    (:style2026 :index 3))
+  ;; Nested messages
+
+  (pi:define-message feature-set.visibility-feature
+      ()
+    ;; Nested enums
+
+    (pi:define-enum feature-set.visibility-feature.default-symbol-visibility
+        ()
+      (:default-symbol-visibility-unknown :index 0)
+      (:export-all :index 1)
+      (:export-top-level :index 2)
+      (:local-all :index 3)
+      (:strict :index 4)))
+
+  (pi:define-message feature-set.proto-limits-feature
+      ()
+    ;; Nested enums
+
+    (pi:define-enum feature-set.proto-limits-feature.enforce-proto-limits
+        ()
+      (:proto-limits-unknown :index 0)
+      (:legacy-no-explicit-limits :index 1)
+      (:proto-limits2026 :index 2)))
+  ;; Fields
+  (field-presence
+   :index 1 :type feature-set.field-presence :kind :enum :label (:optional) :field-presence :explicit :json-name "fieldPresence" :default :field-presence-unknown)
+  (enum-type
+   :index 2 :type feature-set.enum-type :kind :enum :label (:optional) :field-presence :explicit :json-name "enumType" :default :enum-type-unknown)
+  (repeated-field-encoding
+   :index 3 :type feature-set.repeated-field-encoding :kind :enum :label (:optional) :field-presence :explicit :json-name "repeatedFieldEncoding" :default :repeated-field-encoding-unknown)
+  (utf8-validation
+   :index 4 :type feature-set.utf8-validation :kind :enum :label (:optional) :field-presence :explicit :json-name "utf8Validation" :default :utf8-validation-unknown)
+  (message-encoding
+   :index 5 :type feature-set.message-encoding :kind :enum :label (:optional) :field-presence :explicit :json-name "messageEncoding" :default :message-encoding-unknown)
+  (json-format
+   :index 6 :type feature-set.json-format :kind :enum :label (:optional) :field-presence :explicit :json-name "jsonFormat" :default :json-format-unknown)
+  (enforce-naming-style
+   :index 7 :type feature-set.enforce-naming-style :kind :enum :label (:optional) :field-presence :explicit :json-name "enforceNamingStyle" :default :enforce-naming-style-unknown)
+  (default-symbol-visibility
+   :index 8 :type feature-set.visibility-feature.default-symbol-visibility :kind :enum :label (:optional) :field-presence :explicit :json-name "defaultSymbolVisibility" :default :default-symbol-visibility-unknown)
+  (enforce-proto-limits
+   :index 9 :type feature-set.proto-limits-feature.enforce-proto-limits :kind :enum :label (:optional) :field-presence :explicit :json-name "enforceProtoLimits" :default :proto-limits-unknown)
+  ;; Extension ranges
+  (pi:define-extension 1000 9994)
+  (pi:define-extension 9995 9999)
+  (pi:define-extension 10000 10000))
+
+(pi:define-message feature-set-defaults
+    ()
+  ;; Nested messages
+
+  (pi:define-message feature-set-defaults.feature-set-edition-default
+      ()
+    ;; Fields
+    (edition
+     :index 3 :type edition :kind :enum :label (:optional) :field-presence :explicit :json-name "edition" :default :edition-unknown)
+    (overridable-features
+     :index 4 :type feature-set :kind :message :label (:optional) :field-presence :explicit :json-name "overridableFeatures")
+    (fixed-features
+     :index 5 :type feature-set :kind :message :label (:optional) :field-presence :explicit :json-name "fixedFeatures"))
+  ;; Fields
+  (defaults
+   :index 1 :type feature-set-defaults.feature-set-edition-default :kind :message :label (:repeated :list) :field-presence :implicit :json-name "defaults")
+  (minimum-edition
+   :index 4 :type edition :kind :enum :label (:optional) :field-presence :explicit :json-name "minimumEdition" :default :edition-unknown)
+  (maximum-edition
+   :index 5 :type edition :kind :enum :label (:optional) :field-presence :explicit :json-name "maximumEdition" :default :edition-unknown))
+
 (pi:define-message source-code-info
     ()
   ;; Nested messages
@@ -440,7 +702,9 @@
      :index 6 :type cl:string :kind :scalar :label (:repeated :list) :field-presence :implicit :json-name "leadingDetachedComments"))
   ;; Fields
   (location
-   :index 1 :type source-code-info.location :kind :message :label (:repeated :list) :field-presence :implicit :json-name "location"))
+   :index 1 :type source-code-info.location :kind :message :label (:repeated :list) :field-presence :implicit :json-name "location")
+  ;; Extension ranges
+  (pi:define-extension 536000000 536000000))
 
 (pi:define-message generated-code-info
     ()
@@ -448,6 +712,13 @@
 
   (pi:define-message generated-code-info.annotation
       ()
+    ;; Nested enums
+
+    (pi:define-enum generated-code-info.annotation.semantic
+        ()
+      (:none :index 0)
+      (:set :index 1)
+      (:alias :index 2))
     ;; Fields
     (path
      :index 1 :type cl-protobufs:int32 :kind :scalar :label (:repeated :list) :field-presence :implicit :json-name "path" :packed cl:t)
@@ -456,7 +727,9 @@
     (begin
      :index 3 :type cl-protobufs:int32 :kind :scalar :label (:optional) :field-presence :explicit :json-name "begin")
     (end
-     :index 4 :type cl-protobufs:int32 :kind :scalar :label (:optional) :field-presence :explicit :json-name "end"))
+     :index 4 :type cl-protobufs:int32 :kind :scalar :label (:optional) :field-presence :explicit :json-name "end")
+    (semantic
+     :index 5 :type generated-code-info.annotation.semantic :kind :enum :label (:optional) :field-presence :explicit :json-name "semantic" :default :none))
   ;; Fields
   (annotation
    :index 1 :type generated-code-info.annotation :kind :message :label (:repeated :list) :field-presence :implicit :json-name "annotation"))
@@ -465,7 +738,10 @@
 (pi:add-file-descriptor #P"descriptor.proto" 'descriptor)
 )
 
-(cl:export '(aggregate-value
+(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+  (cl:export '(descriptor)))
+
+(pi:export-file-symbols '(aggregate-value
 allow-alias
 annotation
 begin
@@ -474,15 +750,31 @@ cc-generic-services
 client-streaming
 csharp-namespace
 ctype
+debug-redact
+declaration
+default-symbol-visibility
 default-value
+defaults
 dependency
 deprecated
-descriptor
+deprecated-legacy-json-field-conflicts
+deprecation-warning
 descriptor-proto
 descriptor-proto.extension-range
 descriptor-proto.reserved-range
 double-value
+edition
+edition-defaults
+edition-deprecated
+edition-int-to-keyword
+edition-introduced
+edition-json-to-keyword
+edition-keyword-to-int
+edition-keyword-to-json
+edition-removed
 end
+enforce-naming-style
+enforce-proto-limits
 enum-descriptor-proto
 enum-descriptor-proto.enum-reserved-range
 enum-options
@@ -493,30 +785,118 @@ extendee
 extension
 extension-range
 extension-range-options
+extension-range-options.declaration
+extension-range-options.verification-state
+extension-range-options.verification-state-int-to-keyword
+extension-range-options.verification-state-json-to-keyword
+extension-range-options.verification-state-keyword-to-int
+extension-range-options.verification-state-keyword-to-json
+feature-set
+feature-set-defaults
+feature-set-defaults.feature-set-edition-default
+feature-set.enforce-naming-style
+feature-set.enforce-naming-style-int-to-keyword
+feature-set.enforce-naming-style-json-to-keyword
+feature-set.enforce-naming-style-keyword-to-int
+feature-set.enforce-naming-style-keyword-to-json
+feature-set.enum-type
+feature-set.enum-type-int-to-keyword
+feature-set.enum-type-json-to-keyword
+feature-set.enum-type-keyword-to-int
+feature-set.enum-type-keyword-to-json
+feature-set.field-presence
+feature-set.field-presence-int-to-keyword
+feature-set.field-presence-json-to-keyword
+feature-set.field-presence-keyword-to-int
+feature-set.field-presence-keyword-to-json
+feature-set.json-format
+feature-set.json-format-int-to-keyword
+feature-set.json-format-json-to-keyword
+feature-set.json-format-keyword-to-int
+feature-set.json-format-keyword-to-json
+feature-set.message-encoding
+feature-set.message-encoding-int-to-keyword
+feature-set.message-encoding-json-to-keyword
+feature-set.message-encoding-keyword-to-int
+feature-set.message-encoding-keyword-to-json
+feature-set.proto-limits-feature
+feature-set.proto-limits-feature.enforce-proto-limits
+feature-set.proto-limits-feature.enforce-proto-limits-int-to-keyword
+feature-set.proto-limits-feature.enforce-proto-limits-json-to-keyword
+feature-set.proto-limits-feature.enforce-proto-limits-keyword-to-int
+feature-set.proto-limits-feature.enforce-proto-limits-keyword-to-json
+feature-set.repeated-field-encoding
+feature-set.repeated-field-encoding-int-to-keyword
+feature-set.repeated-field-encoding-json-to-keyword
+feature-set.repeated-field-encoding-keyword-to-int
+feature-set.repeated-field-encoding-keyword-to-json
+feature-set.utf8-validation
+feature-set.utf8-validation-int-to-keyword
+feature-set.utf8-validation-json-to-keyword
+feature-set.utf8-validation-keyword-to-int
+feature-set.utf8-validation-keyword-to-json
+feature-set.visibility-feature
+feature-set.visibility-feature.default-symbol-visibility
+feature-set.visibility-feature.default-symbol-visibility-int-to-keyword
+feature-set.visibility-feature.default-symbol-visibility-json-to-keyword
+feature-set.visibility-feature.default-symbol-visibility-keyword-to-int
+feature-set.visibility-feature.default-symbol-visibility-keyword-to-json
+feature-support
+features
 field
 field-descriptor-proto
 field-descriptor-proto.label
 field-descriptor-proto.label-int-to-keyword
+field-descriptor-proto.label-json-to-keyword
 field-descriptor-proto.label-keyword-to-int
+field-descriptor-proto.label-keyword-to-json
 field-descriptor-proto.type
 field-descriptor-proto.type-int-to-keyword
+field-descriptor-proto.type-json-to-keyword
 field-descriptor-proto.type-keyword-to-int
+field-descriptor-proto.type-keyword-to-json
 field-options
 field-options.c-type
 field-options.c-type-int-to-keyword
+field-options.c-type-json-to-keyword
 field-options.c-type-keyword-to-int
+field-options.c-type-keyword-to-json
+field-options.edition-default
+field-options.feature-support
 field-options.js-type
 field-options.js-type-int-to-keyword
+field-options.js-type-json-to-keyword
 field-options.js-type-keyword-to-int
+field-options.js-type-keyword-to-json
+field-options.option-retention
+field-options.option-retention-int-to-keyword
+field-options.option-retention-json-to-keyword
+field-options.option-retention-keyword-to-int
+field-options.option-retention-keyword-to-json
+field-options.option-target-type
+field-options.option-target-type-int-to-keyword
+field-options.option-target-type-json-to-keyword
+field-options.option-target-type-keyword-to-int
+field-options.option-target-type-keyword-to-json
+field-presence
 file
 file-descriptor-proto
 file-descriptor-set
 file-options
 file-options.optimize-mode
 file-options.optimize-mode-int-to-keyword
+file-options.optimize-mode-json-to-keyword
 file-options.optimize-mode-keyword-to-int
+file-options.optimize-mode-keyword-to-json
+fixed-features
+full-name
 generated-code-info
 generated-code-info.annotation
+generated-code-info.annotation.semantic
+generated-code-info.annotation.semantic-int-to-keyword
+generated-code-info.annotation.semantic-json-to-keyword
+generated-code-info.annotation.semantic-keyword-to-int
+generated-code-info.annotation.semantic-keyword-to-json
 go-package
 idempotency-level
 identifier-value
@@ -528,6 +908,7 @@ java-multiple-files
 java-outer-classname
 java-package
 java-string-check-utf8
+json-format
 json-name
 jstype
 label
@@ -536,6 +917,8 @@ leading-comments
 leading-detached-comments
 location
 map-entry
+maximum-edition
+message-encoding
 message-options
 message-set-wire-format
 message-type
@@ -544,7 +927,10 @@ method-descriptor-proto
 method-options
 method-options.idempotency-level
 method-options.idempotency-level-int-to-keyword
+method-options.idempotency-level-json-to-keyword
 method-options.idempotency-level-keyword-to-int
+method-options.idempotency-level-keyword-to-json
+minimum-edition
 name
 name-part
 negative-int-value
@@ -557,22 +943,29 @@ oneof-descriptor-proto
 oneof-index
 oneof-options
 optimize-for
+option-dependency
 options
 output-type
+overridable-features
 package
 packed
 path
 php-class-prefix
-php-generic-services
 php-metadata-namespace
 php-namespace
 positive-int-value
 proto3-optional
 public-dependency
 py-generic-services
+removal-error
+repeated
+repeated-field-encoding
+reserved
 reserved-name
 reserved-range
+retention
 ruby-package
+semantic
 server-streaming
 service
 service-descriptor-proto
@@ -584,12 +977,22 @@ span
 start
 string-value
 swift-prefix
+symbol-visibility
+symbol-visibility-int-to-keyword
+symbol-visibility-json-to-keyword
+symbol-visibility-keyword-to-int
+symbol-visibility-keyword-to-json
 syntax
+targets
 trailing-comments
 type
 type-name
 uninterpreted-option
 uninterpreted-option.name-part
+unverified-lazy
+utf8-validation
 value
+verification
+visibility
 weak
 weak-dependency))

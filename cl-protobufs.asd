@@ -10,7 +10,7 @@
 (defsystem :cl-protobufs
   :name "CL Protobufs"
   :author "Scott McKay"
-  :version "2.0.5"
+  :version "2.0.6"
   :licence "MIT-style"
   :maintainer ("Jon Godbout" "Carl Gay" "Ben Kuehnert")
   :description      "Protobufs for Common Lisp"
@@ -175,8 +175,8 @@ and functionality for working with them."
       ((:file "descriptor")
        (:file "any")
        (:file "source_context")
-       #-ccl (:file "type")
-       #-ccl (:file "api")
+       (:file "type")
+       (:file "api")
        (:file "duration")
        (:file "empty")
        (:file "field_mask")
@@ -193,7 +193,7 @@ and functionality for working with them."
 (defsystem :cl-protobufs/tests
   :name "Protobufs Tests"
   :author "Scott McKay"
-  :version "2.0.5"
+  :version "2.0.6"
   :licence "MIT-style"
   :maintainer ("Jon Godbout" "Carl Gay" "Ben Kuehnert")
   :description      "Test code for Protobufs for Common Lisp"
@@ -214,9 +214,9 @@ and functionality for working with them."
    ;;   service-test.proto are not currently exported.
 
    (:module "root-suite"
-            :serial t
-            :pathname ""
-            :components ((:file "root-suite")))
+    :serial t
+    :pathname ""
+    :components ((:file "root-suite")))
 
    (:module "wire-level-test"
     :serial t
@@ -235,21 +235,14 @@ and functionality for working with them."
                   :depends-on ("descriptor")
                   :proto-search-path ("../google/protobuf/"))))
 
-   (:module "lisp-alias"
-    :serial t
-    :pathname ""
-    :depends-on ("descriptor-extensions")
-    :components ((:protobuf-source-file "lisp-alias"
-                  :proto-search-path ("../" "../google/protobuf/"))))
-
    ;; Google's own protocol buffers and protobuf definitions tests
    (:module "google-tests-proto"
     :serial t
     :pathname ""
     :components
-    ((:protobuf-source-file "unittest_import")
-     (:protobuf-source-file "unittest"
-      :depends-on ("unittest_import"))))
+            ((:protobuf-source-file "unittest_import")
+             (:protobuf-source-file "unittest"
+              :depends-on ("unittest_import"))))
 
    (:module "object-level-test"
     :serial t
@@ -270,12 +263,10 @@ and functionality for working with them."
    (:module "lisp-reference-test"
     :serial t
     :pathname ""
-    :depends-on ("descriptor-extensions")
     :components ((:protobuf-source-file "package_test2")
                  (:protobuf-source-file "package_test1"
                   :depends-on ("package_test2"))
-                 (:protobuf-source-file "forward_reference"
-                  :proto-search-path ("../" "../google/protobuf/"))
+                 (:protobuf-source-file "forward_reference")
                  (:file "lisp-reference-test")))
 
    (:module "nested-extend-test"
@@ -283,6 +274,8 @@ and functionality for working with them."
     :pathname ""
     :components ((:protobuf-source-file "extend-base")
                  (:protobuf-source-file "extend"
+                  :depends-on ("extend-base"))
+                 (:protobuf-source-file "extend-other"
                   :depends-on ("extend-base"))
                  (:file "extend-test")))
 
@@ -301,7 +294,7 @@ and functionality for working with them."
    (:module "deserialize-test"
     :serial t
     :pathname ""
-    :depends-on ("lisp-alias")
+    :depends-on ("object-level-test")
     :components ((:file "deserialize-test")))
 
    (:module "enum-mapping-test"
@@ -336,10 +329,22 @@ and functionality for working with them."
                  (:protobuf-source-file "import-proto")
                  (:file "import-test")))
 
+   (:module "import-public-test"
+    :serial t
+    :pathname ""
+    :components ((:protobuf-source-file "import-public-sibling")
+                 (:protobuf-source-file "import-public-target")
+                 (:protobuf-source-file "import-public-middle")
+                 (:protobuf-source-file "import-public-shim")
+                 (:protobuf-source-file "import-public-consumer")
+                 (:file "import-public-test")))
+
    (:module "lazy-test"
     :serial t
     :pathname ""
-    :components ((:protobuf-source-file "lazy")
+    :depends-on ("descriptor-extensions")
+    :components ((:protobuf-source-file "lazy"
+                  :proto-search-path ("../" "../google/protobuf/"))
                  (:file "lazy-test")))
 
    (:module "truncated-input-test"
@@ -348,19 +353,6 @@ and functionality for working with them."
     :depends-on ("root-suite")
     :components ((:protobuf-source-file "truncated-input")
                  (:file "truncated-input-test")))
-
-   (:module "negative-int32-test"
-    :serial t
-    :pathname ""
-    :depends-on ("root-suite")
-    :components ((:protobuf-source-file "negative-int32")
-                 (:file "negative-int32-test")))
-
-   (:module "lisp-alias-test"
-    :serial t
-    :pathname ""
-    :depends-on ("lisp-alias")
-    :components ((:file "lisp-alias-test")))
 
    (:module "float-test"
     :serial t
@@ -393,7 +385,15 @@ and functionality for working with them."
     :serial t
     :pathname ""
     :depends-on ("text-format-test")
-    :components ((:file "json-test")))
+    :components ((:protobuf-source-file "json_enumvalue_options"
+                  :proto-pathname "../google/protobuf/json_enumvalue_options.proto"
+                  :proto-search-path ("../" "../google/protobuf/"))
+                 (:protobuf-source-file "json_options"
+                  :proto-pathname "../google/protobuf/json_options.proto"
+                  :proto-search-path ("../" "../google/protobuf/"))
+                 (:protobuf-source-file "json-custom-enum"
+                  :proto-search-path ("../" "../google/protobuf/"))
+                 (:file "json-test")))
 
    (:module "zigzag-test"
     :serial t
@@ -404,6 +404,7 @@ and functionality for working with them."
    (:module "well-known-types-test"
     :serial t
     :pathname ""
+    :depends-on ("brown-test")
     :components ((:file "well-known-types-test")))
 
    (:module "google-test"
@@ -411,15 +412,16 @@ and functionality for working with them."
     :pathname ""
     :depends-on ("root-suite" "brown-test" "google-tests-proto")
     :components
-    ((:file "full-test")
-     (:static-file "golden_message.data")
-     (:static-file "golden_packed_message.data")))
+            ((:file "full-test")
+             (:static-file "golden_message.data")
+             (:static-file "golden_packed_message.data")))
 
    ;; ABCL is slow, these tests take to long.
    #-abcl
    (:module "timing-test"
     :serial t
     :pathname ""
+    :depends-on ("text-format-test")
     :components ((:protobuf-source-file "proto3")
                  (:protobuf-source-file "serialization")
                  (:file "timing-test")))

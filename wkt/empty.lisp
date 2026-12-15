@@ -34,4 +34,7 @@
 (pi:add-file-descriptor #P"empty.proto" 'empty)
 )
 
-(cl:export '(empty))
+(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+  (cl:export '(empty)))
+
+(pi:export-file-symbols '(empty))

@@ -6,21 +6,18 @@
 
 #include "message.h"
 
-#include <stddef.h>
-
 #include <algorithm>
 #include <memory>
-#include <set>
+#include <string>
 #include <unordered_set>
+#include <vector>
 
-#include "absl/strings/str_cat.h"
-#include "absl/strings/ascii.h"
-#include <google/protobuf/descriptor.pb.h>
-#include <google/protobuf/extension_set.h>
-#include "proto2-descriptor-extensions.pb.h"
+#include <absl/strings/str_cat.h>
 #include "enum.h"
 #include "field.h"
 #include "names.h"
+#include <google/protobuf/descriptor.h>
+#include <google/protobuf/descriptor.pb.h>
 #include <google/protobuf/io/printer.h>
 
 namespace google {
@@ -50,14 +47,12 @@ MessageGenerator::~MessageGenerator() {}
 
 // Generate code for a normal message.
 void MessageGenerator::Generate(io::Printer* printer) {
-  GenerateSource(printer, lisp_name_, -1);
+  GenerateSource(printer, lisp_name_);
 }
 
-// Generate code for a message or group. If it's a group, tag is a field number
-// > 0.
+// Generate code for a message or group.
 void MessageGenerator::GenerateSource(io::Printer* printer,
-                                      const std::string& lisp_name,
-                                      const int tag) {
+                                      const std::string& lisp_name) {
   // If descriptor_ describes a map entry message, ignore it. We do not use
   // this generated message for map types.
   if (descriptor_->options().map_entry())
@@ -73,14 +68,6 @@ void MessageGenerator::GenerateSource(io::Printer* printer,
   if (CamelIsSpitting(descriptor_->name())) {
     printer->Print("\n :name \"$name$\"", "name", descriptor_->name());
     printer->Annotate("name", descriptor_->name());
-  }
-  if (descriptor_->options().HasExtension(lisp_alias)) {
-    // The symbol most likely doesn't exist yet.  Use double-colon to create
-    // the symbol if doesn't exist yet.
-    const std::string& lasn =
-        ToLispAliasSymbolName(descriptor_->options().GetExtension(lisp_alias));
-    printer->Print("\n :alias-for $for$", "for", lasn);
-    printer->Annotate("for", lasn);
   }
   // END message options.
   printer->Print(")");
@@ -124,8 +111,7 @@ void MessageGenerator::GenerateSource(io::Printer* printer,
             // TODO(cgay): This is untested and doesn't work.
             MessageGenerator group(field->message_type());
             group.GenerateSource(printer,
-                                 ToLispName(field->message_type()->name()),
-                                 field->number());
+                                 ToLispName(field->message_type()->name()));
           } else {
             GenerateField(printer, field);
           }
@@ -144,15 +130,8 @@ void MessageGenerator::GenerateSource(io::Printer* printer,
     }
   }  // Done with fields
 
-  if (descriptor_->extension_count() > 0) {
-    printer->Print("\n;; Extensions");
-    for (int i = 0; i < descriptor_->extension_count(); ++i) {
-      GenerateExtension(
-          printer, descriptor_->extension(i), descriptor_->file());
-    }
-  }
-
-  if (descriptor_->extension_range_count() > 0) {
+  if (descriptor_->extension_range_count() > 0 &&
+      !descriptor_->options().message_set_wire_format()) {
     printer->Print("\n;; Extension ranges");
     for (int i = 0; i < descriptor_->extension_range_count(); ++i) {
       const Descriptor::ExtensionRange* range = descriptor_->extension_range(i);
@@ -172,6 +151,38 @@ void MessageGenerator::GenerateSource(io::Printer* printer,
   printer->Outdent();
 }
 
+bool MessageGenerator::HasEmittableExtensions() const {
+  if (descriptor_->options().map_entry()) {
+    return false;
+  }
+  for (int i = 0; i < descriptor_->extension_count(); ++i) {
+    if (!IsMessageSetExtension(descriptor_->extension(i))) {
+      return true;
+    }
+  }
+  for (int n = 0; n < descriptor_->nested_type_count(); ++n) {
+    if (nested_[n]->HasEmittableExtensions()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+void MessageGenerator::GenerateExtensions(io::Printer* printer) {
+  if (descriptor_->options().map_entry()) {
+    return;
+  }
+  for (int n = 0; n < descriptor_->nested_type_count(); ++n) {
+    nested_[n]->GenerateExtensions(printer);
+  }
+  for (int i = 0; i < descriptor_->extension_count(); ++i) {
+    if (!IsMessageSetExtension(descriptor_->extension(i))) {
+      GenerateExtension(
+          printer, descriptor_->extension(i), descriptor_->file());
+    }
+  }
+}
+
 void MessageGenerator::AddExports(std::vector<std::string>* exports) {
   for (int n = 0; n < descriptor_->nested_type_count(); ++n) {
     nested_[n]->AddExports(exports);
@@ -184,20 +195,9 @@ void MessageGenerator::AddExports(std::vector<std::string>* exports) {
     exports->push_back(FieldLispName(descriptor_->field(i)));
   }
   for (int i = 0; i < descriptor_->extension_count(); ++i) {
-    exports->push_back(FieldLispName(descriptor_->extension(i)));
-  }
-}
-
-void MessageGenerator::AddPackages(std::set<std::string>* packages) {
-  if (descriptor_->options().HasExtension(lisp_alias)) {
-    const std::string alias = descriptor_->options().GetExtension(lisp_alias);
-    const size_t colon = alias.find(':');
-    if (colon != std::string::npos && colon > 0) {
-      packages->insert(absl::AsciiStrToUpper(alias.substr(0, colon)));
+    if (!IsMessageSetExtension(descriptor_->extension(i))) {
+      exports->push_back(FieldLispName(descriptor_->extension(i)));
     }
-  }
-  for (int i = 0; i < descriptor_->nested_type_count(); ++i) {
-    nested_[i]->AddPackages(packages);
   }
 }
 

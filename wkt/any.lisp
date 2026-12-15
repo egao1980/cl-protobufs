@@ -39,6 +39,9 @@
 (pi:add-file-descriptor #P"any.proto" 'any)
 )
 
-(cl:export '(any
+(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+  (cl:export '(any)))
+
+(pi:export-file-symbols '(any
 type-url
 value))

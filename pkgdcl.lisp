@@ -32,6 +32,8 @@
    #:enum-keywords
    #:enum-int-to-keyword
    #:enum-keyword-to-int
+   #:enum-keyword-to-json
+   #:enum-json-to-keyword
 
    ;; Serialization to/from various formats
 
@@ -51,6 +53,7 @@
    #:parse-text-format
    #:print-text-format
    #:fmt
+   #:*escape-non-ascii*
 
    ;; Descriptors -- descriptors contain all the information parsed from .proto
    ;; files and may be looked up by the symbol naming a protobuf message, enum,
@@ -86,6 +89,9 @@
    #:enum-descriptor-class
    #:enum-descriptor-name
    #:enum-descriptor-values
+   #:enum-value-descriptor-name
+   #:enum-value-descriptor-value
+   #:enum-value-descriptor-json-name
 
    ;; The map-* versions are deprecated, to be removed in release 4.0.
    #:proto-key-type    #:map-key-type
@@ -172,6 +178,17 @@
    #:define-service
 
    #:add-file-descriptor
+   #:export-file-symbols
+   #:reexport-file-symbols
+
+   #:make-file-descriptor
+   #:make-message-descriptor
+   #:make-field-descriptor
+   #:make-extension-descriptor
+   #:make-service-descriptor
+   #:make-method-descriptor
+   #:make-option-descriptor
+   #:make-option
 
    ;; TODO(cgay): These should be removed or moved to the interface package, as
    ;; appropriate.

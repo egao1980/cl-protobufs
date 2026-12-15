@@ -85,7 +85,10 @@
 (pi:add-file-descriptor #P"wrappers.proto" 'wrappers)
 )
 
-(cl:export '(bool-value
+(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+  (cl:export '(wrappers)))
+
+(pi:export-file-symbols '(bool-value
 bytes-value
 double-value
 float-value
@@ -94,5 +97,4 @@ int64-value
 string-value
 u-int32-value
 u-int64-value
-value
-wrappers))
+value))

@@ -22,8 +22,8 @@
     :syntax :proto3
 
     :package "google.protobuf"
-    :import '("source_context.proto"
-    "type.proto"))
+    :import '("google/protobuf/source_context.proto"
+    "google/protobuf/type.proto"))
 )
 
 
@@ -45,7 +45,9 @@
   (mixins
    :index 6 :type mixin :kind :message :label (:repeated :list) :field-presence :implicit :json-name "mixins")
   (syntax
-   :index 7 :type cl-protobufs.google.protobuf::syntax :kind :enum :label (:optional) :field-presence :implicit :json-name "syntax" :default :syntax-proto2))
+   :index 7 :type cl-protobufs.google.protobuf::syntax :kind :enum :label (:optional) :field-presence :implicit :json-name "syntax" :default :syntax-proto2)
+  (edition
+   :index 8 :type cl:string :kind :scalar :label (:optional) :field-presence :implicit :json-name "edition"))
 
 (pi:define-message method
     ()
@@ -63,7 +65,9 @@
   (options
    :index 6 :type cl-protobufs.google.protobuf::option :kind :message :label (:repeated :list) :field-presence :implicit :json-name "options")
   (syntax
-   :index 7 :type cl-protobufs.google.protobuf::syntax :kind :enum :label (:optional) :field-presence :implicit :json-name "syntax" :default :syntax-proto2))
+   :index 7 :type cl-protobufs.google.protobuf::syntax :kind :enum :label (:optional) :field-presence :implicit :json-name "syntax" :default :syntax-proto2)
+  (edition
+   :index 8 :type cl:string :kind :scalar :label (:optional) :field-presence :implicit :json-name "edition"))
 
 (pi:define-message mixin
     ()
@@ -77,7 +81,11 @@
 (pi:add-file-descriptor #P"api.proto" 'api)
 )
 
-(cl:export '(api
+(cl:eval-when (:compile-toplevel :load-toplevel :execute)
+  (cl:export '(api)))
+
+(pi:export-file-symbols '(api
+edition
 method
 methods
 mixin
